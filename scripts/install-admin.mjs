@@ -1,0 +1,31 @@
+import pg from "pg";
+import { readFile } from "node:fs/promises";
+if(process.env.HEALTH_INSTALL_ADMIN!=="yes")throw new Error("Explicit migration opt-in required");
+if(process.env.DB_HOST!=="pgsql1.simply.com"||process.env.DB_NAME!=="akselslot_dk_db_funktion360_health")throw new Error("Unexpected target");
+const c=new pg.Client({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,...(process.env.DB_CA_CERT?{ca:process.env.DB_CA_CERT}:{})},connectionTimeoutMillis:5000,statement_timeout:20000,query_timeout:25000});
+try{
+ await c.connect();await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360017001)");
+ const db=await c.query("SELECT current_database() name");if(db.rows[0].name!==process.env.DB_NAME)throw new Error("Wrong target");
+ const s=await c.query("SELECT to_regclass('health_identity.credentials') AS installed");
+ if(!s.rows[0].installed)await c.query(await readFile(new URL("../database/013_admin.sql",import.meta.url),"utf8"));
+ const counts=await c.query("SELECT count(*)::int tables,count(*) FILTER (WHERE rowsecurity)::int rls FROM pg_tables WHERE left(schemaname,7)='health_'");
+ if(counts.rows[0].tables!==54||counts.rows[0].rls!==54)throw new Error("Unexpected table state");
+ const w="f3600000-0000-4000-8000-000000000001";
+ const owner=(await c.query("SELECT m.id FROM health_identity.memberships m JOIN health_identity.accounts a ON a.id=m.user_id WHERE m.workspace_id=$1 AND a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND a.active AND m.active AND m.role='owner'",[w])).rows[0];if(!owner)throw new Error("Missing admin");
+ await c.query("SAVEPOINT admin_smoke");
+ const a=(await c.query("INSERT INTO health_identity.accounts(provider,provider_subject) VALUES('local','sim-smoke-test') RETURNING id")).rows[0].id;
+ const m=(await c.query("INSERT INTO health_identity.memberships(workspace_id,user_id,role) VALUES($1,$2,'viewer') RETURNING id",[w,a])).rows[0].id;
+ await c.query("INSERT INTO health_identity.credentials(account_id,salt,password_hash) VALUES($1,repeat('a',32),repeat('b',128))",[a]);
+ const sid=(await c.query("INSERT INTO health_identity.sessions(workspace_id,membership_id,token_hash,expires_at) VALUES($1,$2,repeat('c',64),now()+interval '1 hour') RETURNING id",[w,m])).rows[0].id;
+ const employee=(await c.query("SELECT id FROM health_identity.staff WHERE workspace_id=$1 AND user_id IS NULL AND active LIMIT 1",[w])).rows[0].id;
+ const patient=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND synthetic LIMIT 1",[w])).rows[0].id;
+ await c.query("UPDATE health_identity.staff SET user_id=$2 WHERE id=$1",[employee,a]);
+ const grant=(await c.query("INSERT INTO health_identity.access_grants(workspace_id,staff_id,patient_id,granted_by) VALUES($1,$2,$3,$4) RETURNING id",[w,employee,patient,owner.id])).rows[0].id;
+ await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,staff_id,patient_id,action) VALUES($1,$2,$3,$4,'journal.read')",[w,m,employee,patient]);
+ await c.query("UPDATE health_identity.sessions SET revoked_at=now() WHERE id=$1",[sid]);
+ await c.query("UPDATE health_identity.access_grants SET revoked_at=now() WHERE id=$1",[grant]);
+ const check=(await c.query("SELECT (SELECT count(*)::int FROM health_identity.sessions WHERE id=$1 AND revoked_at IS NULL) sessions,(SELECT count(*)::int FROM health_identity.access_grants WHERE id=$2 AND revoked_at IS NULL) grants,(SELECT count(*)::int FROM health_identity.memberships WHERE id=$3 AND role='owner') owners",[sid,grant,m])).rows[0];
+ if(check.sessions||check.grants||check.owners)throw new Error("Revocation or role check failed");
+ await c.query("ROLLBACK TO SAVEPOINT admin_smoke");await c.query("COMMIT");
+ console.log("[admin] COMMITTED: "+JSON.stringify({...counts.rows[0],employeeSessionGrantRevocation:"PASS (rolled back)"}));
+}catch(e){await c.query("ROLLBACK").catch(()=>{});console.error("[admin] FAILED: "+(typeof e.code==="string"&&/^[A-Z0-9_]{1,60}$/.test(e.code)?e.code:"VERIFICATION_FAILED"));process.exitCode=1;}finally{await c.end().catch(()=>{});}

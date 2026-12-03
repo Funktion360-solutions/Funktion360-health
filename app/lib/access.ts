@@ -1,20 +1,56 @@
-import { createHash, createHmac, timingSafeEqual, randomBytes } from "node:crypto";
+import { createHash, timingSafeEqual, randomBytes, scrypt } from "node:crypto";
 import { cookies } from "next/headers";
 import pg from "pg";
 const workspace="f3600000-0000-4000-8000-000000000001";
-const cookieName="health_session";
+const cookieName="health_session_v2";
 function secret(){const p=process.env.HEALTH_ADMIN_PASSWORD;return p&&p.length>=32?p:null;}
-function key(p:string){return createHmac("sha256",p).update("Funktion360 session v1").digest();}
 function equal(a:string,b:string){return timingSafeEqual(createHash("sha256").update(a).digest(),createHash("sha256").update(b).digest());}
 export function configured(){return !!secret();}
-export function matches(password:string){const p=secret();return !!p&&password.length<=512&&equal(password,p);}
-export async function beginSession(){const p=secret();if(!p)throw new Error("Unconfigured");const expires=Math.floor(Date.now()/1000)+3600;const payload=expires+"."+randomBytes(24).toString("base64url");const signature=createHmac("sha256",key(p)).update(payload).digest("base64url");(await cookies()).set(cookieName,payload+"."+signature,{httpOnly:true,secure:process.env.NODE_ENV==="production",sameSite:"strict",path:"/",maxAge:3600});}
-export async function endSession(){(await cookies()).delete(cookieName);}
-async function validSession(){const p=secret(),token=(await cookies()).get(cookieName)?.value;if(!p||!token||token.length>256)return false;const parts=token.split(".");if(parts.length!==3)return false;const [exp,nonce,sig]=parts;const expiry=Number(exp),now=Math.floor(Date.now()/1000);if(!Number.isSafeInteger(expiry)||expiry<=now||expiry>now+3600||!nonce.match(/^[A-Za-z0-9_-]{32}$/))return false;return equal(sig,createHmac("sha256",key(p)).update(exp+"."+nonce).digest("base64url"));}
+function hashToken(token:string){return createHash("sha256").update(token).digest("hex");}
+function passwordHash(password:string,salt:string):Promise<string>{return new Promise((resolve,reject)=>scrypt(password,Buffer.from(salt,"hex"),64,{N:16384,r:8,p:1,maxmem:33554432},(err,key)=>err?reject(err):resolve(key.toString("hex"))));}
+async function tokenHash(){const token=(await cookies()).get(cookieName)?.value;return token&&/^[A-Za-z0-9_-]{43}$/.test(token)?hashToken(token):null;}
+async function identity(client:pg.PoolClient){
+ const hash=await tokenHash();if(!hash)return null;
+ const r=await client.query("SELECT m.id,m.role,a.id AS account_id,a.provider,a.provider_subject,s.id AS staff_id,s.organization_id,s.unit_id,s.display_name FROM health_identity.sessions x JOIN health_identity.memberships m ON m.workspace_id=x.workspace_id AND m.id=x.membership_id AND m.active JOIN health_identity.accounts a ON a.id=m.user_id AND a.active LEFT JOIN health_identity.staff s ON s.workspace_id=m.workspace_id AND s.user_id=a.id AND s.active WHERE x.workspace_id=$1 AND x.token_hash=$2 AND x.revoked_at IS NULL AND x.expires_at>now() AND ((m.role='owner' AND a.provider='bootstrap' AND a.provider_subject='simulation-admin') OR (m.role='viewer' AND a.provider='local' AND s.id IS NOT NULL))",[workspace,hash]);
+ return r.rowCount===1?r.rows[0]:null;
+}
+export async function beginLogin(username:string,password:string){
+ const user=username.trim().toLowerCase();if(!/^[a-z0-9][a-z0-9._-]{2,39}$/.test(user)||password.length>512||!password.length)return null;
+ const c=await getPool().connect();let result:string|null=null,token="";
+ try{
+  await c.query("BEGIN");
+  // Serialize the short rate-limit reservation, then release before expensive hashing.
+  await c.query("SELECT pg_advisory_xact_lock(360017002)");
+  const limit=await c.query("INSERT INTO health_identity.login_limits(workspace_id,bucket,attempts) VALUES($1,$2,1) ON CONFLICT(workspace_id,bucket) DO UPDATE SET attempts=CASE WHEN health_identity.login_limits.window_start<now()-interval '15 minutes' THEN 1 ELSE health_identity.login_limits.attempts+1 END,window_start=CASE WHEN health_identity.login_limits.window_start<now()-interval '15 minutes' THEN now() ELSE health_identity.login_limits.window_start END RETURNING attempts",[workspace,"global"]);
+  if(limit.rows[0].attempts>60){await c.query("COMMIT");return null;}
+  const per=await c.query("INSERT INTO health_identity.login_limits(workspace_id,bucket,attempts) VALUES($1,$2,1) ON CONFLICT(workspace_id,bucket) DO UPDATE SET attempts=CASE WHEN health_identity.login_limits.window_start<now()-interval '15 minutes' THEN 1 ELSE health_identity.login_limits.attempts+1 END,window_start=CASE WHEN health_identity.login_limits.window_start<now()-interval '15 minutes' THEN now() ELSE health_identity.login_limits.window_start END RETURNING attempts",[workspace,"user:"+user]);
+  await c.query("COMMIT");if(per.rows[0].attempts>8)return null;
+  const r=await c.query("SELECT a.id AS account_id,m.id,m.role,k.salt,k.password_hash FROM health_identity.accounts a JOIN health_identity.memberships m ON m.user_id=a.id AND m.active LEFT JOIN health_identity.credentials k ON k.account_id=a.id LEFT JOIN health_identity.staff s ON s.workspace_id=m.workspace_id AND s.user_id=a.id AND s.active WHERE m.workspace_id=$1 AND a.active AND ((a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND m.role='owner' AND $2='simulation-admin') OR (a.provider='local' AND a.provider_subject=$2 AND m.role='viewer' AND s.id IS NOT NULL))",[workspace,user]);
+  const a=r.rows[0],p=secret();
+  const derived=await passwordHash(password,a?.salt??"00000000000000000000000000000000");
+  const valid=!!a&&(a.role==="owner"?!!p&&equal(password,p):!!a.password_hash&&equal(derived,a.password_hash));
+  await c.query("BEGIN");
+  await c.query("SELECT pg_advisory_xact_lock(360017003)");
+  // Recheck identity and credential after hashing, against concurrent reset/disable.
+  const current=valid?await c.query("SELECT m.id FROM health_identity.memberships m JOIN health_identity.accounts a ON a.id=m.user_id AND a.active LEFT JOIN health_identity.credentials k ON k.account_id=a.id LEFT JOIN health_identity.staff s ON s.workspace_id=m.workspace_id AND s.user_id=a.id AND s.active WHERE m.workspace_id=$1 AND m.id=$2 AND m.active AND ((m.role='owner' AND a.provider='bootstrap' AND a.provider_subject='simulation-admin') OR (m.role='viewer' AND a.provider='local' AND s.id IS NOT NULL AND k.password_hash=$3))",[workspace,a.id,a.password_hash??null]):null;
+  if(current?.rowCount===1){
+   token=randomBytes(32).toString("base64url");
+   await c.query("INSERT INTO health_identity.sessions(workspace_id,membership_id,token_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')",[workspace,a.id,hashToken(token)]);
+   await c.query("DELETE FROM health_identity.login_limits WHERE workspace_id=$1 AND bucket=$2",[workspace,"user:"+user]);
+   result=a.role==="owner"?"/":"/employee";
+  }
+  await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,action,detail) VALUES($1,$2,$3,$4)",[workspace,result?a.id:null,result?"login.success":"login.failure",result?"Godkendt login":"Afvist login"]);
+  await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+ if(result)(await cookies()).set(cookieName,token,{httpOnly:true,secure:process.env.NODE_ENV==="production",sameSite:"strict",path:"/",maxAge:3600});
+ return result;
+}
+export async function endSession(){const h=await tokenHash();if(h){const c=await getPool().connect();try{await c.query("BEGIN");const r=await c.query("UPDATE health_identity.sessions SET revoked_at=now() WHERE workspace_id=$1 AND token_hash=$2 AND revoked_at IS NULL RETURNING membership_id",[workspace,h]);if(r.rowCount)await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,action) VALUES($1,$2,'logout')",[workspace,r.rows[0].membership_id]);await c.query("COMMIT");}catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}}(await cookies()).delete(cookieName);(await cookies()).delete("health_session");}
+async function validSession(){const c=await getPool().connect();try{return (await identity(c))?.role==="owner";}finally{c.release();}}
 let pool:pg.Pool|undefined;
 function getPool(){if(!pool){for(const k of ["DB_HOST","DB_PORT","DB_NAME","DB_USER","DB_PASSWORD"])if(!process.env[k])throw new Error("Database unconfigured");pool=new pg.Pool({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,...(process.env.DB_CA_CERT?{ca:process.env.DB_CA_CERT}:{})},max:2,idleTimeoutMillis:10000,connectionTimeoutMillis:5000,statement_timeout:5000,query_timeout:6000});}return pool;}
 
-async function owner(client:pg.PoolClient){const r=await client.query("SELECT m.id,m.role FROM health_identity.accounts a JOIN health_identity.memberships m ON m.user_id=a.id WHERE a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND a.active AND m.active AND m.workspace_id=$1 AND m.role='owner'",[workspace]);return r.rowCount===1?r.rows[0]:null;}
+async function owner(client:pg.PoolClient){const a=await identity(client);return a?.role==="owner"?a:null;}
 export async function getAuthorizedData(){
  if(!await validSession())return null;
  const client=await getPool().connect();
@@ -598,5 +634,76 @@ export async function mutateSimulation(op:string,scenario:string,minutes:number)
   await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
   await c.query("SELECT health_simulation.control($1,$2,$3,$4,$5)",[workspace,m.id,op,scenario,minutes]);
   await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+
+export async function getAdminData(){
+ const c=await getPool().connect();try{await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");if(!await owner(c)){await c.query("ROLLBACK");return null;}
+ const staff=await c.query("SELECT s.id,s.display_name,s.profession,s.sim_authorization_id,s.active,u.name AS unit,o.name AS organization,a.provider_subject AS username,a.active AS account_active,m.id AS membership_id FROM health_identity.staff s JOIN health_organization.organizations o ON o.workspace_id=s.workspace_id AND o.id=s.organization_id LEFT JOIN health_organization.units u ON u.workspace_id=s.workspace_id AND u.id=s.unit_id LEFT JOIN health_identity.accounts a ON a.id=s.user_id AND a.provider='local' LEFT JOIN health_identity.memberships m ON m.workspace_id=s.workspace_id AND m.user_id=a.id WHERE s.workspace_id=$1 ORDER BY s.display_name",[workspace]);
+ const patients=await c.query("SELECT id,patient_number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+ const grants=await c.query("SELECT g.id,s.display_name,p.patient_number,g.revoked_at IS NOT NULL AS revoked FROM health_identity.access_grants g JOIN health_identity.staff s ON s.workspace_id=g.workspace_id AND s.id=g.staff_id JOIN health_registry.patients p ON p.workspace_id=g.workspace_id AND p.id=g.patient_id WHERE g.workspace_id=$1 ORDER BY g.created_at DESC LIMIT 200",[workspace]);
+ const sessions=await c.query("SELECT x.id,a.provider_subject,m.role,to_char(x.expires_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS expires FROM health_identity.sessions x JOIN health_identity.memberships m ON m.workspace_id=x.workspace_id AND m.id=x.membership_id JOIN health_identity.accounts a ON a.id=m.user_id WHERE x.workspace_id=$1 AND x.revoked_at IS NULL AND x.expires_at>now() ORDER BY x.created_at DESC LIMIT 100",[workspace]);
+ const units=await c.query("SELECT u.id,u.name,o.name AS organization,o.kind,o.sim_sor_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 ORDER BY o.name,u.name",[workspace]);
+ const events=await c.query("SELECT e.id::text,e.action,e.detail,s.display_name,p.patient_number,to_char(e.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_identity.security_events e LEFT JOIN health_identity.staff s ON s.workspace_id=e.workspace_id AND s.id=e.staff_id LEFT JOIN health_registry.patients p ON p.workspace_id=e.workspace_id AND p.id=e.patient_id WHERE e.workspace_id=$1 ORDER BY e.id DESC LIMIT 100",[workspace]);
+ await c.query("COMMIT");return {staff:staff.rows,patients:patients.rows,grants:grants.rows,sessions:sessions.rows,units:units.rows,events:events.rows};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateAdmin(input:{kind:string;staff:string;username:string;password:string;patient:string;grant:string;session:string;unit:string;profession:string}){
+ const c=await getPool().connect();try{await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360017003)");const m=await owner(c);if(!m)throw new Error("Access denied");
+ let staff:string|null=null,patient:string|null=null,action="";
+ if(input.kind==="staff"){
+  const roles:Record<string,string[]>={practice:["doctor","nurse","secretary"],hospital:["doctor","nurse","secretary"],laboratory:["lab_technician"],radiology:["radiographer","radiologist"],pharmacy:["pharmacist","pharmacy_technician"],municipality:["care_worker","care_planner","nurse"]};
+  const u=(await c.query("SELECT u.id,u.organization_id,o.kind FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2",[workspace,input.unit])).rows[0];if(!u||!roles[u.kind]?.includes(input.profession))throw new Error("Invalid role");
+  const code=randomBytes(6).toString("hex").toUpperCase();
+  staff=(await c.query("INSERT INTO health_identity.staff(workspace_id,organization_id,unit_id,display_name,profession,sim_authorization_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,u.organization_id,u.id,"Simulationsmedarbejder "+code,input.profession,"SIM-AUTH-"+code])).rows[0].id;
+  await c.query("INSERT INTO health_identity.staff_roles(workspace_id,staff_id,role_code) VALUES($1,$2,$3)",[workspace,staff,input.profession]);action="staff.create";
+ }else if(input.kind==="revoke_session"){
+  const x=await c.query("UPDATE health_identity.sessions SET revoked_at=now() WHERE workspace_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING id",[workspace,input.session]);if(x.rowCount!==1)throw new Error("Invalid session");action="session.revoke";
+ }else if(input.kind==="revoke_grant"){
+  const x=(await c.query("UPDATE health_identity.access_grants SET revoked_at=now() WHERE workspace_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING staff_id,patient_id",[workspace,input.grant])).rows[0];if(!x)throw new Error("Invalid grant");staff=x.staff_id;patient=x.patient_id;action="grant.revoke";
+ }else{
+  const s=(await c.query("SELECT s.id,s.user_id,s.active,a.provider,m.id AS membership_id FROM health_identity.staff s LEFT JOIN health_identity.accounts a ON a.id=s.user_id LEFT JOIN health_identity.memberships m ON m.workspace_id=s.workspace_id AND m.user_id=s.user_id WHERE s.workspace_id=$1 AND s.id=$2 FOR UPDATE OF s",[workspace,input.staff])).rows[0];if(!s||!s.active)throw new Error("Invalid staff");staff=s.id;
+  if(input.kind==="create"||input.kind==="reset"){
+   if(input.password.length<16||input.password.length>128)throw new Error("Invalid password");
+   const salt=randomBytes(16).toString("hex"),hash=await passwordHash(input.password,salt);
+   if(input.kind==="create"){
+    const username=input.username.trim().toLowerCase();if(s.user_id||!/^sim-[a-z0-9][a-z0-9._-]{2,35}$/.test(username))throw new Error("Invalid username");
+    const a=(await c.query("INSERT INTO health_identity.accounts(provider,provider_subject) VALUES('local',$1) RETURNING id",[username])).rows[0].id;
+    await c.query("INSERT INTO health_identity.credentials(account_id,salt,password_hash) VALUES($1,$2,$3)",[a,salt,hash]);
+    await c.query("INSERT INTO health_identity.memberships(workspace_id,user_id,role) VALUES($1,$2,'viewer')",[workspace,a]);
+    await c.query("UPDATE health_identity.staff SET user_id=$3 WHERE workspace_id=$1 AND id=$2",[workspace,staff,a]);action="account.create";
+   }else{
+    if(s.provider!=="local"||!s.membership_id)throw new Error("Invalid account");
+    await c.query("UPDATE health_identity.credentials SET salt=$2,password_hash=$3,changed_at=now() WHERE account_id=$1",[s.user_id,salt,hash]);
+    await c.query("UPDATE health_identity.sessions SET revoked_at=now() WHERE workspace_id=$1 AND membership_id=$2 AND revoked_at IS NULL",[workspace,s.membership_id]);action="password.reset";
+   }
+  }else if(["disable","enable"].includes(input.kind)){
+   if(s.provider!=="local"||!s.membership_id)throw new Error("Invalid account");
+   await c.query("UPDATE health_identity.accounts SET active=$2 WHERE id=$1",[s.user_id,input.kind==="enable"]);
+   await c.query("UPDATE health_identity.sessions SET revoked_at=now() WHERE workspace_id=$1 AND membership_id=$2 AND revoked_at IS NULL",[workspace,s.membership_id]);action="account."+input.kind;
+  }else if(input.kind==="grant"){
+   if(s.provider!=="local"||!s.membership_id)throw new Error("Invalid account");
+   const p=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND id=$2 AND synthetic AND active",[workspace,input.patient])).rows[0];if(!p)throw new Error("Invalid patient");patient=p.id;
+   await c.query("INSERT INTO health_identity.access_grants(workspace_id,staff_id,patient_id,granted_by) VALUES($1,$2,$3,$4)",[workspace,staff,patient,m.id]);action="grant.create";
+  }else throw new Error("Invalid action");
+ }
+ await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,staff_id,patient_id,action) VALUES($1,$2,$3,$4,$5)",[workspace,m.id,staff,patient,action]);await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function getEmployeeData(requested:string){
+ const c=await getPool().connect();try{await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ");const a=await identity(c);if(!a||a.role!=="viewer"||!a.staff_id){await c.query("ROLLBACK");return null;}
+ const roles=await c.query("SELECT role_code FROM health_identity.staff_roles WHERE workspace_id=$1 AND staff_id=$2 ORDER BY role_code",[workspace,a.staff_id]);
+ const units=await c.query("SELECT u.name AS unit,o.name AS organization FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.id=$3",[workspace,a.unit_id,a.organization_id]);
+ const patients=await c.query("SELECT p.id,p.patient_number,p.given_name||' '||p.family_name AS name FROM health_identity.access_grants g JOIN health_registry.patients p ON p.workspace_id=g.workspace_id AND p.id=g.patient_id AND p.synthetic AND p.active WHERE g.workspace_id=$1 AND g.staff_id=$2 AND g.revoked_at IS NULL ORDER BY p.patient_number LIMIT 500",[workspace,a.staff_id]);
+ const selected=patients.rows.find(p=>p.patient_number===requested)??null;
+ // Only clinical documentation roles can read notes; pharmacy, secretariat and other roles get assigned patient identifiers only.
+ const canRead=roles.rows.some(r=>["doctor","nurse","care_worker","care_planner"].includes(r.role_code));
+ let notes:any[]=[];
+ if(selected&&canRead){
+  notes=(await c.query("SELECT body,to_char(created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_clinical.journal_notes WHERE workspace_id=$1 AND patient_id=$2 AND organization_id=$3 AND unit_id=$4 ORDER BY created_at DESC LIMIT 100",[workspace,selected.id,a.organization_id,a.unit_id])).rows;
+  await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,staff_id,patient_id,action,detail) VALUES($1,$2,$3,$4,'journal.read','Afgrænset opslag i egen enhed')",[workspace,a.id,a.staff_id,selected.id]);
+ }
+ await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,staff_id,action) VALUES($1,$2,$3,'directory.read')",[workspace,a.id,a.staff_id]);
+ await c.query("COMMIT");return {name:a.display_name,roles:roles.rows.map(r=>String(r.role_code)),unit:units.rows[0],patients:patients.rows,selected,notes,canRead};
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
