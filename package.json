@@ -1,6 +1,6 @@
 {
   "name": "funktion360-health",
-  "version": "0.19.0",
+  "version": "1.0.0-rc.1",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -20,7 +20,8 @@
     "db:install-homecare": "node scripts/install-homecare.mjs",
     "db:install-integration": "node scripts/install-integration.mjs",
     "db:install-simulation": "node scripts/install-simulation.mjs",
-    "db:install-admin": "node scripts/install-admin.mjs"
+    "db:install-admin": "node scripts/install-admin.mjs",
+    "db:install-system": "node scripts/install-system.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

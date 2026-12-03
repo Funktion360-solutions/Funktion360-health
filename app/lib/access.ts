@@ -717,3 +717,38 @@ export async function getWorkspaceSnapshot(){
  await c.query("COMMIT");return {role:"owner" as const,patients:patients.rows.map(p=>({number:String(p.number),name:String(p.name)})),status:{queued:Number(status.queued),failed:Number(status.failed),paused:Number(status.paused),emergency:Number(status.emergency),lab:Number(status.lab),radiology:Number(status.radiology),recorded:String(status.recorded)}};
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getMailData(folder:string,requested:string){
+ const c=await getPool().connect();try{await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");const a=await identity(c);if(!a){await c.query("ROLLBACK");return null;}
+ const config=(await c.query("SELECT mail_enabled,operation_mode FROM health_identity.system_config WHERE workspace_id=$1",[workspace])).rows[0];if(!config)throw new Error("Missing config");
+ const recipients=await c.query("SELECT m.id,coalesce(s.display_name,'Simulationsadministrator') AS name,acc.provider_subject AS username FROM health_identity.memberships m JOIN health_identity.accounts acc ON acc.id=m.user_id LEFT JOIN health_identity.staff s ON s.workspace_id=m.workspace_id AND s.user_id=acc.id AND s.active WHERE m.workspace_id=$1 AND m.id<>$2 AND health_identity.mail_eligible($1,m.id) ORDER BY name",[workspace,a.id]);
+ const unread=(await c.query("SELECT count(*)::int n FROM health_identity.internal_mail WHERE workspace_id=$1 AND recipient_id=$2 AND read_at IS NULL",[workspace,a.id])).rows[0].n;
+ const messages=await c.query("SELECT b.id,b.subject,b.sender_id,b.recipient_id,coalesce(ss.display_name,sa.provider_subject) AS sender,coalesce(rs.display_name,ra.provider_subject) AS recipient,b.read_at IS NOT NULL AS is_read,to_char(b.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS created FROM health_identity.internal_mail b JOIN health_identity.memberships sm ON sm.workspace_id=b.workspace_id AND sm.id=b.sender_id JOIN health_identity.accounts sa ON sa.id=sm.user_id JOIN health_identity.memberships rm ON rm.workspace_id=b.workspace_id AND rm.id=b.recipient_id JOIN health_identity.accounts ra ON ra.id=rm.user_id LEFT JOIN health_identity.staff ss ON ss.workspace_id=b.workspace_id AND ss.user_id=sa.id LEFT JOIN health_identity.staff rs ON rs.workspace_id=b.workspace_id AND rs.user_id=ra.id WHERE b.workspace_id=$1 AND (CASE WHEN $3='sent' THEN b.sender_id=$2 ELSE b.recipient_id=$2 END) ORDER BY b.created_at DESC LIMIT 200",[workspace,a.id,folder]);
+ let selected=null;
+ if(messages.rows.some(m=>m.id===requested))selected=(await c.query("SELECT id,subject,body,read_at IS NOT NULL AS is_read,recipient_id=$3 AS incoming FROM health_identity.internal_mail WHERE workspace_id=$1 AND id=$2 AND (sender_id=$3 OR recipient_id=$3)",[workspace,requested,a.id])).rows[0]??null;
+ await c.query("COMMIT");return {role:String(a.role),config,recipients:recipients.rows,unread:Number(unread),messages:messages.rows,selected};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateMail(input:{kind:string;recipient:string;subject:string;body:string;message:string}){
+ const c=await getPool().connect();try{await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360017003)");const a=await identity(c);if(!a)throw new Error("Access denied");
+ let id=input.message;
+ if(input.kind==="send"){if(input.subject.length>100||input.body.length>2000)throw new Error("Invalid length");id=(await c.query("SELECT health_identity.send_internal_mail($1,$2,$3,$4,$5) AS id",[workspace,a.id,input.recipient,input.subject,input.body])).rows[0].id;}
+ else if(input.kind==="read"){await c.query("SELECT health_identity.read_internal_mail($1,$2,$3)",[workspace,a.id,id]);}else throw new Error("Invalid operation");
+ await c.query("COMMIT");return id;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function getSystemData(){
+ const c=await getPool().connect();try{await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");if(!await owner(c)){await c.query("ROLLBACK");return null;}
+ const config=(await c.query("SELECT mail_enabled,operation_mode,to_char(updated_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS updated FROM health_identity.system_config WHERE workspace_id=$1",[workspace])).rows[0];if(!config)throw new Error("Missing config");
+ const schemas=await c.query("SELECT schemaname,count(*)::int tables,count(*) FILTER (WHERE rowsecurity)::int rls FROM pg_tables WHERE left(schemaname,7)='health_' GROUP BY schemaname ORDER BY schemaname");
+ const stats=(await c.query("SELECT current_setting('server_version') AS version,(SELECT count(*)::int FROM health_identity.internal_mail WHERE workspace_id=$1) mail,(SELECT count(*)::int FROM health_identity.internal_mail WHERE workspace_id=$1 AND read_at IS NULL) unread,(SELECT count(*)::int FROM health_identity.sessions WHERE workspace_id=$1 AND revoked_at IS NULL AND expires_at>now()) sessions",[workspace])).rows[0];
+ const events=await c.query("SELECT e.id::text,e.action,a.provider_subject AS actor,to_char(e.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_identity.system_events e JOIN health_identity.memberships m ON m.workspace_id=e.workspace_id AND m.id=e.actor_id JOIN health_identity.accounts a ON a.id=m.user_id WHERE e.workspace_id=$1 ORDER BY e.id DESC LIMIT 100",[workspace]);
+ await c.query("COMMIT");return {config,schemas:schemas.rows,stats,events:events.rows};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateSystem(enabled:boolean,mode:string){
+ if(!["normal","maintenance_notice"].includes(mode))throw new Error("Invalid mode");
+ const c=await getPool().connect();try{await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360017003)");const a=await owner(c);if(!a)throw new Error("Access denied");
+ await c.query("SELECT health_identity.set_system_config($1,$2,$3,$4)",[workspace,a.id,enabled,mode]);await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}

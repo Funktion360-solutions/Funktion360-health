@@ -94,7 +94,9 @@ export const programs = [
     "description": "Virtuelt ur og scenarier",
     "icon": "clock",
     "color": "#527782"
-  }
+  },
+  {"id":"mail","name":"Intern post","path":"/mail","description":"Indbakke og sendt post","icon":"clipboard","color":"#b58a43"},
+  {"id":"system","name":"Systemkonfiguration","path":"/system","description":"Konfiguration og releasekontrol","icon":"network","color":"#466888"}
 ] as const;
 export type Program=typeof programs[number];
 export type ProgramId=Program["id"];
