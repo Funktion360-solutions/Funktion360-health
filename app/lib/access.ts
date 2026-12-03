@@ -389,3 +389,62 @@ export async function mutateLaboratory(input:{kind:string;patient:string;unit:st
   await c.query("COMMIT");return id;
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getRadiologyData(requested:string,requestedPatient:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind IN ('practice','hospital') ORDER BY o.name,u.name",[workspace]);
+  const modalities=await c.query("SELECT m.id,m.code,u.name AS unit FROM health_radiology.modalities m JOIN health_organization.units u ON u.workspace_id=m.workspace_id AND u.id=m.unit_id WHERE m.workspace_id=$1 AND m.active ORDER BY m.code",[workspace]);
+  const orders=await c.query("SELECT q.id,q.accession,q.status,q.indication,m.code,p.patient_number,p.given_name||' '||p.family_name AS patient,u.name AS sender,to_char(q.booked_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS booked,s.study_uid,s.phantom_seed,s.frame_count,r.body,to_char(r.validated_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS validated FROM health_radiology.referrals q JOIN health_registry.patients p ON p.workspace_id=q.workspace_id AND p.id=q.patient_id AND p.synthetic JOIN health_radiology.modalities m ON m.workspace_id=q.workspace_id AND m.id=q.modality_id JOIN health_organization.units u ON u.workspace_id=q.workspace_id AND u.id=q.unit_id LEFT JOIN health_radiology.studies s ON s.workspace_id=q.workspace_id AND s.referral_id=q.id LEFT JOIN health_radiology.reports r ON r.workspace_id=q.workspace_id AND r.referral_id=q.id WHERE q.workspace_id=$1 ORDER BY (q.status IN ('referred','booked','acquired','reported')) DESC,q.created_at DESC LIMIT 500",[workspace]);
+  const selected=orders.rows.find(x=>x.id===requested)||orders.rows.find(x=>x.patient_number===requestedPatient)||orders.rows[0]||null;
+  await c.query("COMMIT");return {patients:patients.rows,units:units.rows,modalities:modalities.rows,orders:orders.rows,selected,requestedPatient};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateRadiology(input:{kind:string;patient:string;unit:string;modality:string;order:string;indication:string;date:string;body:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360013002)");
+  const audit=async(action:string,patient:string,entity:string,organization:string,unit:string)=>c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,patient,entity,organization,unit]);
+  let id:string;
+  if(input.kind==="refer"){
+   if(!["SIM-undersøgelse A","SIM-undersøgelse B","SIM-kontrol"].includes(input.indication))throw new Error("Invalid indication");
+   const u=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind IN ('practice','hospital')",[workspace,input.unit])).rows[0];
+   const mod=(await c.query("SELECT * FROM health_radiology.modalities WHERE workspace_id=$1 AND id=$2 AND active",[workspace,input.modality])).rows[0];
+   const p=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient])).rows[0];if(!u||!mod||!p)throw new Error("Invalid referral");
+   id=(await c.query("INSERT INTO health_radiology.referrals(workspace_id,patient_id,organization_id,unit_id,rad_organization_id,rad_unit_id,modality_id,author_membership_id,accession,indication) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'SIM-RAD-'||upper(replace(gen_random_uuid()::text,'-','')),$9) RETURNING id",[workspace,p.id,u.organization_id,u.id,mod.organization_id,mod.unit_id,mod.id,m.id,input.indication])).rows[0].id;
+   await audit("rad.refer",p.id,id,u.organization_id,u.id);
+  }else{
+   const q=(await c.query("SELECT q.*,mod.code FROM health_radiology.referrals q JOIN health_radiology.modalities mod ON mod.workspace_id=q.workspace_id AND mod.id=q.modality_id JOIN health_registry.patients p ON p.workspace_id=q.workspace_id AND p.id=q.patient_id AND p.synthetic AND p.active WHERE q.workspace_id=$1 AND q.id=$2 FOR UPDATE OF q",[workspace,input.order])).rows[0];if(!q)throw new Error("Invalid referral");id=q.id;
+   const scope=[workspace,id,q.patient_id,q.rad_organization_id,q.rad_unit_id];
+   let status:string;
+   if(input.kind==="book"&&q.status==="referred"){
+    if(!/^\d{4}-\d{2}-\d{2}T\d{2}:(00|30)$/.test(input.date))throw new Error("Use half-hour slot");
+    const b=await c.query("SELECT to_char(($1::timestamp AT TIME ZONE 'Europe/Copenhagen') AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD\"T\"HH24:MI') AS local",[input.date]);if(b.rows[0].local!==input.date)throw new Error("Invalid local time");
+    await c.query("UPDATE health_radiology.referrals SET booked_at=$3::timestamp AT TIME ZONE 'Europe/Copenhagen',status='booked',updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,id,input.date]);status="booked";
+   }else if(input.kind==="acquire"&&q.status==="booked"){
+    const uid="2.25."+BigInt("0x"+randomBytes(16).toString("hex")).toString();
+    const seed=1+randomBytes(4).readUInt32BE(0)%999999;
+    await c.query("INSERT INTO health_radiology.studies(workspace_id,referral_id,patient_id,rad_organization_id,rad_unit_id,acquired_by,study_uid,phantom_seed,frame_count) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",[...scope,m.id,uid,seed,["SIM-CT","SIM-MR"].includes(q.code)?16:4]);status="acquired";
+   }else if(input.kind==="report"&&q.status==="acquired"){
+    const body=input.body.trim();if(body.length<1||body.length>3900||/\b\d{6}[- ]?\d{4}\b/.test(body))throw new Error("Invalid synthetic report");
+    const study=(await c.query("SELECT id FROM health_radiology.studies WHERE workspace_id=$1 AND referral_id=$2",[workspace,id])).rows[0];if(!study)throw new Error("Missing study");
+    await c.query("INSERT INTO health_radiology.reports(workspace_id,referral_id,patient_id,rad_organization_id,rad_unit_id,study_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",[...scope,study.id,m.id,body]);status="reported";
+   }else if(input.kind==="validate"&&q.status==="reported"){
+    const r=(await c.query("SELECT id,body FROM health_radiology.reports WHERE workspace_id=$1 AND referral_id=$2 AND validated_at IS NULL FOR UPDATE",[workspace,id])).rows[0];if(!r)throw new Error("Invalid report");
+    const j=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,q.patient_id,q.rad_organization_id,q.rad_unit_id,m.id,"SIM-radiologi "+q.code+": "+r.body])).rows[0];
+    await c.query("UPDATE health_radiology.reports SET validated_at=now(),validated_by=$3,journal_note_id=$4 WHERE workspace_id=$1 AND id=$2",[workspace,r.id,m.id,j.id]);status="validated";
+    await audit("journal.create",q.patient_id,j.id,q.rad_organization_id,q.rad_unit_id);
+   }else if(input.kind==="cancel"&&["referred","booked"].includes(q.status)){status="cancelled";}
+   else throw new Error("Invalid state");
+   await c.query("UPDATE health_radiology.referrals SET status=$3,updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,id,status]);
+   await audit("rad."+input.kind,q.patient_id,id,q.rad_organization_id,q.rad_unit_id);
+  }
+  await c.query("COMMIT");return id;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}

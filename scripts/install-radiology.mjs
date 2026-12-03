@@ -1,0 +1,35 @@
+import pg from "pg";
+import { readFile } from "node:fs/promises";
+if(process.env.HEALTH_INSTALL_RADIOLOGY!=="yes")throw new Error("Explicit migration opt-in required");
+if(process.env.DB_HOST!=="pgsql1.simply.com"||process.env.DB_NAME!=="akselslot_dk_db_funktion360_health")throw new Error("Unexpected target");
+const c=new pg.Client({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,...(process.env.DB_CA_CERT?{ca:process.env.DB_CA_CERT}:{})},connectionTimeoutMillis:5000,statement_timeout:20000,query_timeout:25000});
+try {
+ await c.connect();await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360013001)");
+ const db=await c.query("SELECT current_database() name");if(db.rows[0].name!==process.env.DB_NAME)throw new Error("Wrong target");
+ const s=await c.query("SELECT nspname FROM pg_namespace WHERE nspname='health_radiology'");
+ if(s.rowCount===0)await c.query(await readFile(new URL("../database/009_radiology.sql",import.meta.url),"utf8"));
+ const counts=await c.query("SELECT count(*)::int tables,count(*) FILTER (WHERE rowsecurity)::int rls FROM pg_tables WHERE left(schemaname,7)='health_'");
+ if(counts.rows[0].tables!==37||counts.rows[0].rls!==37)throw new Error("Unexpected table state");
+ const w="f3600000-0000-4000-8000-000000000001";
+ const m=(await c.query("SELECT m.id FROM health_identity.memberships m JOIN health_identity.accounts a ON a.id=m.user_id WHERE m.workspace_id=$1 AND a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND a.active AND m.active AND m.role='owner'",[w])).rows[0];
+ const u=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.id=u.organization_id AND o.workspace_id=u.workspace_id WHERE u.workspace_id=$1 AND o.kind='practice' LIMIT 1",[w])).rows[0];
+ const mod=(await c.query("SELECT * FROM health_radiology.modalities WHERE workspace_id=$1 AND active LIMIT 1",[w])).rows[0];
+ if(!m||!u||!mod)throw new Error("Missing fixtures");
+ await c.query("SAVEPOINT rad_smoke");
+ const patient=(await c.query("INSERT INTO health_registry.patients(workspace_id,patient_number,given_name,family_name,birth_date) VALUES($1,'SIM-999999999993','Testpatient','Radiology smoke','2000-01-01') RETURNING id",[w])).rows[0].id;
+ const q=(await c.query("INSERT INTO health_radiology.referrals(workspace_id,patient_id,organization_id,unit_id,rad_organization_id,rad_unit_id,modality_id,author_membership_id,accession,indication) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'SIM-RAD-'||upper(replace(gen_random_uuid()::text,'-','')),'SIM-kontrol') RETURNING id",[w,patient,u.organization_id,u.id,mod.organization_id,mod.unit_id,mod.id,m.id])).rows[0].id;
+ await c.query("UPDATE health_radiology.referrals SET status='booked',booked_at=now() WHERE id=$1",[q]);
+ const scope=[w,q,patient,mod.organization_id,mod.unit_id];
+ const study=(await c.query("INSERT INTO health_radiology.studies(workspace_id,referral_id,patient_id,rad_organization_id,rad_unit_id,acquired_by,study_uid,phantom_seed,frame_count) VALUES($1,$2,$3,$4,$5,$6,'2.25.123456789987654321',42,12) RETURNING id",[...scope,m.id])).rows[0].id;
+ await c.query("UPDATE health_radiology.referrals SET status='acquired' WHERE id=$1",[q]);
+ const report=(await c.query("INSERT INTO health_radiology.reports(workspace_id,referral_id,patient_id,rad_organization_id,rad_unit_id,study_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6,$7,'SIM phantom smoke') RETURNING id",[...scope,study,m.id])).rows[0].id;
+ await c.query("UPDATE health_radiology.referrals SET status='reported' WHERE id=$1",[q]);
+ const j=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,'SIM radiology smoke report') RETURNING id",[w,patient,mod.organization_id,mod.unit_id,m.id])).rows[0].id;
+ await c.query("UPDATE health_radiology.reports SET validated_at=now(),validated_by=$2,journal_note_id=$3 WHERE id=$1",[report,m.id,j]);
+ await c.query("UPDATE health_radiology.referrals SET status='validated' WHERE id=$1",[q]);
+ await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,'rad.validate',$3,$4,$5,$6)",[w,m.id,patient,q,mod.organization_id,mod.unit_id]);
+ const check=await c.query("SELECT count(*)::int n FROM health_radiology.referrals q JOIN health_radiology.studies s ON s.referral_id=q.id JOIN health_radiology.reports r ON r.study_id=s.id JOIN health_clinical.journal_notes j ON j.id=r.journal_note_id JOIN health_audit.events e ON e.entity_id=q.id WHERE q.id=$1 AND q.status='validated' AND r.validated_at IS NOT NULL",[q]);if(check.rows[0].n!==1)throw new Error("Verification failed");
+ await c.query("ROLLBACK TO SAVEPOINT rad_smoke");
+ const seed=await c.query("SELECT count(*)::int modalities FROM health_radiology.modalities WHERE workspace_id=$1",[w]);
+ await c.query("COMMIT");console.log("[radiology] COMMITTED: "+JSON.stringify({...counts.rows[0],...seed.rows[0],referralBookingStudyReportValidationJournalAudit:"PASS (rolled back)"}));
+}catch(e){await c.query("ROLLBACK").catch(()=>{});console.error("[radiology] FAILED: "+(typeof e.code==="string"&&/^[A-Z0-9_]{1,60}$/.test(e.code)?e.code:"VERIFICATION_FAILED"));process.exitCode=1;}finally{await c.end().catch(()=>{});}
