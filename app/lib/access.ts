@@ -752,3 +752,38 @@ export async function mutateSystem(enabled:boolean,mode:string){
  await c.query("SELECT health_identity.set_system_config($1,$2,$3,$4)",[workspace,a.id,enabled,mode]);await c.query("COMMIT");
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+// Health Core workbench: a bounded register page and one explicitly selected patient.
+export async function getCoreWorkbench(input:{patient:string;search:string;inactive:boolean;page:number;note:string;unit:string;journalPage:number}){
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+  const actor=await owner(c);if(!actor){await c.query("ROLLBACK");return null;}
+  const search=input.search.trim().slice(0,100),note=input.note.trim().slice(0,200);
+  const scope=[workspace,search,input.inactive];
+  const where="workspace_id=$1 AND synthetic AND ($3::boolean OR active) AND ($2='' OR strpos(lower(given_name||' '||family_name||' '||patient_number),lower($2))>0)";
+  const total=Number((await c.query("SELECT count(*)::int AS n FROM health_registry.patients WHERE "+where,scope)).rows[0].n);
+  const page=Math.min(Math.max(1,input.page),Math.max(1,Math.ceil(total/50)));
+  const columns="id,patient_number,given_name||' '||family_name AS name,extract(year FROM age(current_date,birth_date))::int AS age,active";
+  const register=await c.query("SELECT "+columns+" FROM health_registry.patients WHERE "+where+" ORDER BY patient_number,id LIMIT 50 OFFSET $4",[...scope,(page-1)*50]);
+  const mapPatient=(p:any)=>({id:String(p.patient_number),name:String(p.name),age:Number(p.age),status:p.active?"Aktiv":"Inaktiv"});
+  const selected=input.patient&&/^SIM-[0-9]{6,12}$/.test(input.patient)?(await c.query("SELECT "+columns+" FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND patient_number=$2",[workspace,input.patient])).rows[0]:null;
+  const organizations=await c.query("SELECT o.id,o.name,o.kind,u.id AS unit_id,u.name AS unit_name FROM health_organization.organizations o JOIN health_organization.units u ON u.workspace_id=o.workspace_id AND u.organization_id=o.id WHERE o.workspace_id=$1 ORDER BY o.name,u.name",[workspace]);
+  const units=organizations.rows.map(o=>({id:String(o.id),name:String(o.name),kind:String(o.kind),unitId:String(o.unit_id),unitName:String(o.unit_name)}));
+  const unit=units.some(u=>u.unitId===input.unit)?input.unit:"";
+  let journal:{id:string;body:string;recorded:string;unit:string;organization:string}[]=[],journalTotal=0,allNotes=0,journalPage=1;
+  if(selected){
+   const filters=[workspace,selected.id,note,unit];
+   const joins=" FROM health_clinical.journal_notes j JOIN health_organization.units u ON u.workspace_id=j.workspace_id AND u.id=j.unit_id JOIN health_organization.organizations o ON o.workspace_id=j.workspace_id AND o.id=j.organization_id ";
+   const match=" WHERE j.workspace_id=$1 AND j.patient_id=$2 AND ($3='' OR strpos(lower(j.body||' '||u.name||' '||o.name),lower($3))>0) AND ($4='' OR j.unit_id::text=$4)";
+   allNotes=Number((await c.query("SELECT count(*)::int AS n FROM health_clinical.journal_notes WHERE workspace_id=$1 AND patient_id=$2",[workspace,selected.id])).rows[0].n);
+   journalTotal=Number((await c.query("SELECT count(*)::int AS n"+joins+match,filters)).rows[0].n);
+   journalPage=Math.min(Math.max(1,input.journalPage),Math.max(1,Math.ceil(journalTotal/25)));
+   const rows=await c.query("SELECT j.id,j.body,to_char(j.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded,u.name AS unit,o.name AS organization"+joins+match+" ORDER BY j.created_at DESC,j.id DESC LIMIT 25 OFFSET $5",[...filters,(journalPage-1)*25]);
+   journal=rows.rows.map(n=>({id:String(n.id),body:String(n.body),recorded:String(n.recorded),unit:String(n.unit),organization:String(n.organization)}));
+   await c.query("INSERT INTO health_identity.security_events(workspace_id,actor_membership_id,patient_id,action,detail) VALUES($1,$2,$3,'journal.read','Health Core: eksplicit patientopslag')",[workspace,actor.id,selected.id]);
+  }
+  await c.query("COMMIT");
+  return {role:String(actor.role),patients:register.rows.map(mapPatient),current:selected?mapPatient(selected):null,missing:Boolean(input.patient&&!selected),total,page,search,inactive:input.inactive,units,note,unit,journal,journalTotal,allNotes,journalPage};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
