@@ -7,7 +7,7 @@ const states:Record<string,string>={open:"Åben",dispensed:"Ekspederet",cancelle
 function Confirm(){return <label className="confirm-synthetic"><input type="checkbox" name="confirmed" value="yes" required/> Bekræft simulation</label>}
 export default async function Pharmacy({searchParams}:{searchParams:Promise<{patient?:string;unit?:string;result?:string;scan?:string}>}){
  const q=await searchParams;let data;try{data=await getPharmacyData(q.patient??"",q.unit??"");}catch{return <main className="login-shell"><section className="login-window"><div className="titlebar">Apotek – Systembesked</div><div className="dialogbody">Modulet kunne ikke læses. <a href="/">Health Core</a></div></section></main>;}
- if(!data)redirect("/login");const patient=data.patient?.number??"",unit=data.unit?.id??"",scan=(q.scan??"").trim().toUpperCase();
+ if(!data)redirect("/login");if(q.patient&&!data.patients.some(p=>p.number===q.patient))return <main className="main"><h2>Valgt testpatient blev ikke fundet</h2><p>Ingen anden patient er valgt automatisk.</p><a href="/pharmacy">Åbn modulets oversigt</a></main>;const patient=data.patient?.number??"",unit=data.unit?.id??"",scan=(q.scan??"").trim().toUpperCase();
  const scanned=scan?data.inventory.filter(p=>p.code===scan):data.inventory;
  function Context(){return <><input type="hidden" name="patient" value={patient}/><input type="hidden" name="unit" value={unit}/></>}
  return <div className="desktop pharmacy"><header className="titlebar"><span>✚ &nbsp; Funktion360 Apotek – Ekspedition (v0.9.0)</span><span>SIMULATION · <a style={{color:"white"}} href="/logout">Log ud</a></span></header>
