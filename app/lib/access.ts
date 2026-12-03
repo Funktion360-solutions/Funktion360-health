@@ -213,3 +213,56 @@ export async function mutatePharmacy(input:{kind:string;patient:string;unit:stri
   await c.query("COMMIT");
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getHospitalData(requested:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const beds=await c.query("SELECT b.id,b.code,b.room_label,b.organization_id,u.name AS unit,o.name AS organization,ba.admission_id,p.patient_number,p.given_name||' '||p.family_name AS patient FROM health_hospital.beds b JOIN health_organization.units u ON u.workspace_id=b.workspace_id AND u.id=b.unit_id JOIN health_organization.organizations o ON o.workspace_id=b.workspace_id AND o.id=b.organization_id LEFT JOIN health_hospital.bed_assignments ba ON ba.workspace_id=b.workspace_id AND ba.bed_id=b.id AND ba.ended_at IS NULL LEFT JOIN health_registry.patients p ON p.workspace_id=ba.workspace_id AND p.id=ba.patient_id AND p.synthetic WHERE b.workspace_id=$1 AND b.active ORDER BY o.name,u.name,b.code",[workspace]);
+  const admissions=await c.query("SELECT a.id,a.admission_number AS number,a.organization_id,a.status,a.reason,p.patient_number,p.given_name||' '||p.family_name AS patient,to_char(a.admitted_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS admitted,to_char(a.discharged_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS discharged,b.code AS bed,u.name AS unit FROM health_hospital.admissions a JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id AND p.synthetic LEFT JOIN health_hospital.bed_assignments ba ON ba.workspace_id=a.workspace_id AND ba.admission_id=a.id AND ba.ended_at IS NULL LEFT JOIN health_hospital.beds b ON b.workspace_id=ba.workspace_id AND b.id=ba.bed_id LEFT JOIN health_organization.units u ON u.workspace_id=ba.workspace_id AND u.id=ba.unit_id WHERE a.workspace_id=$1 ORDER BY (a.status='admitted') DESC,a.admitted_at DESC LIMIT 500",[workspace]);
+  const selected=admissions.rows.find(a=>a.id===requested)||admissions.rows[0]||null;
+  const documents=await c.query("SELECT d.kind,j.body,u.name AS unit,to_char(d.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_hospital.documents d JOIN health_clinical.journal_notes j ON j.workspace_id=d.workspace_id AND j.id=d.journal_note_id JOIN health_organization.units u ON u.workspace_id=d.workspace_id AND u.id=d.unit_id WHERE d.workspace_id=$1 AND d.admission_id=$2 ORDER BY d.created_at DESC LIMIT 200",[workspace,selected?.id??null]);
+  const transfers=await c.query("SELECT b.code,u.name AS unit,to_char(a.started_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS started,to_char(a.ended_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS ended FROM health_hospital.bed_assignments a JOIN health_hospital.beds b ON b.workspace_id=a.workspace_id AND b.id=a.bed_id JOIN health_organization.units u ON u.workspace_id=a.workspace_id AND u.id=a.unit_id WHERE a.workspace_id=$1 AND a.admission_id=$2 ORDER BY a.started_at DESC LIMIT 200",[workspace,selected?.id??null]);
+  await c.query("COMMIT");
+  return {patients:patients.rows,beds:beds.rows,admissions:admissions.rows,selected,documents:documents.rows,transfers:transfers.rows};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateHospital(input:{kind:string;patient:string;admission:string;bed:string;reason:string;body:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360010002)");
+  const freeBed=async()=>{const r=await c.query("SELECT b.* FROM health_hospital.beds b JOIN health_organization.organizations o ON o.workspace_id=b.workspace_id AND o.id=b.organization_id WHERE b.workspace_id=$1 AND b.id=$2 AND b.active AND o.kind='hospital' AND NOT EXISTS(SELECT 1 FROM health_hospital.bed_assignments ba WHERE ba.workspace_id=b.workspace_id AND ba.bed_id=b.id AND ba.ended_at IS NULL) FOR UPDATE OF b",[workspace,input.bed]);if(r.rowCount!==1)throw new Error("Bed unavailable");return r.rows[0];};
+  const audit=async(action:string,patient:string,entity:string,organization:string,unit:string)=>c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,patient,entity,organization,unit]);
+  let admissionId:string;
+  if(input.kind==="admit"){
+   if(!["Planlagt simulation","Observation","Overflytning"].includes(input.reason))throw new Error("Invalid reason");
+   const p=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient])).rows[0];if(!p)throw new Error("Invalid patient");
+   const bed=await freeBed();
+   const a=(await c.query("INSERT INTO health_hospital.admissions(workspace_id,patient_id,organization_id,author_membership_id,admission_number,reason) VALUES($1,$2,$3,$4,'SIM-IND-'||upper(replace(gen_random_uuid()::text,'-','')),$5) RETURNING id",[workspace,p.id,bed.organization_id,m.id,input.reason])).rows[0];admissionId=a.id;
+   await c.query("INSERT INTO health_hospital.bed_assignments(workspace_id,admission_id,patient_id,organization_id,unit_id,bed_id) VALUES($1,$2,$3,$4,$5,$6)",[workspace,a.id,p.id,bed.organization_id,bed.unit_id,bed.id]);
+   await audit("hospital.admit",p.id,a.id,bed.organization_id,bed.unit_id);
+  }else{
+   const a=(await c.query("SELECT a.*,ba.id AS assignment_id,ba.unit_id,ba.bed_id FROM health_hospital.admissions a JOIN health_hospital.bed_assignments ba ON ba.workspace_id=a.workspace_id AND ba.admission_id=a.id AND ba.ended_at IS NULL JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id WHERE a.workspace_id=$1 AND a.id=$2 AND a.status='admitted' AND p.synthetic AND p.active FOR UPDATE OF a,ba",[workspace,input.admission])).rows[0];if(!a)throw new Error("Invalid admission");admissionId=a.id;
+   if(input.kind==="transfer"){
+    const bed=await freeBed();if(bed.organization_id!==a.organization_id)throw new Error("Cross-hospital transfer not supported");
+    await c.query("UPDATE health_hospital.bed_assignments SET ended_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,a.assignment_id]);
+    await c.query("INSERT INTO health_hospital.bed_assignments(workspace_id,admission_id,patient_id,organization_id,unit_id,bed_id) VALUES($1,$2,$3,$4,$5,$6)",[workspace,a.id,a.patient_id,a.organization_id,bed.unit_id,bed.id]);
+    await audit("hospital.transfer",a.patient_id,a.id,a.organization_id,bed.unit_id);
+   }else if(["round","nursing","discharge"].includes(input.kind)){
+    const body=input.body.trim();if(body.length<1||body.length>3900||/\b\d{6}[- ]?\d{4}\b/.test(body))throw new Error("Invalid synthetic note");
+    const labels:Record<string,string>={round:"SIM-stuegang",nursing:"SIM-sygeplejenotat",discharge:"SIM-epikrise"};
+    const note=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,a.patient_id,a.organization_id,a.unit_id,m.id,labels[input.kind]+": "+body])).rows[0];
+    const doc=(await c.query("INSERT INTO health_hospital.documents(workspace_id,admission_id,patient_id,organization_id,unit_id,journal_note_id,kind) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[workspace,a.id,a.patient_id,a.organization_id,a.unit_id,note.id,input.kind])).rows[0];
+    await audit("journal.create",a.patient_id,note.id,a.organization_id,a.unit_id);
+    await audit("hospital."+input.kind,a.patient_id,doc.id,a.organization_id,a.unit_id);
+    if(input.kind==="discharge"){await c.query("UPDATE health_hospital.bed_assignments SET ended_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,a.assignment_id]);await c.query("UPDATE health_hospital.admissions SET status='discharged',discharged_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,a.id]);}
+   }else throw new Error("Invalid operation");
+  }
+  await c.query("COMMIT");return admissionId;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
