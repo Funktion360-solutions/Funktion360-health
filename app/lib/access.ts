@@ -448,3 +448,83 @@ export async function mutateRadiology(input:{kind:string;patient:string;unit:str
   await c.query("COMMIT");return id;
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getCareData(requested:string,requestedPatient:string,day:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind='municipality' ORDER BY name",[workspace]);
+  const cases=await c.query("SELECT k.*,p.patient_number,p.given_name||' '||p.family_name AS patient,u.name AS unit FROM health_homecare.cases k JOIN health_registry.patients p ON p.workspace_id=k.workspace_id AND p.id=k.patient_id AND p.synthetic JOIN health_organization.units u ON u.workspace_id=k.workspace_id AND u.id=k.unit_id WHERE k.workspace_id=$1 ORDER BY p.patient_number LIMIT 500",[workspace]);
+  const selected=cases.rows.find(k=>k.id===requested)||cases.rows.find(k=>k.patient_number===requestedPatient)||(!requestedPatient?cases.rows[0]:null)||null;
+  const services=await c.query("SELECT id,service_code,minutes,active FROM health_homecare.services WHERE workspace_id=$1 AND case_id=$2 ORDER BY active DESC,created_at DESC",[workspace,selected?.id??null]);
+  const routines=await c.query("SELECT period,body FROM health_homecare.routines WHERE workspace_id=$1 AND case_id=$2 ORDER BY CASE period WHEN 'Morgen' THEN 1 WHEN 'Middag' THEN 2 WHEN 'Aften' THEN 3 ELSE 4 END",[workspace,selected?.id??null]);
+  const staff=await c.query("SELECT id,display_name FROM health_identity.staff WHERE workspace_id=$1 AND organization_id=$2 AND unit_id=$3 AND active AND profession IN ('care_worker','nurse','care_planner') ORDER BY display_name",[workspace,selected?.organization_id??null,selected?.unit_id??null]);
+  const today=(await c.query("SELECT to_char(now() AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD') AS day")).rows[0].day;
+  const date=/^\d{4}-\d{2}-\d{2}$/.test(day)&&Number.isFinite(Date.parse(day))?day:today;
+  const visits=await c.query("SELECT v.id,v.case_id,v.status,s.service_code,t.display_name AS staff,p.patient_number,p.given_name||' '||p.family_name AS patient,to_char(v.starts_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS start,to_char(v.ends_at AT TIME ZONE 'Europe/Copenhagen','HH24:MI') AS finish,j.body FROM health_homecare.visits v JOIN health_homecare.services s ON s.workspace_id=v.workspace_id AND s.id=v.service_id JOIN health_identity.staff t ON t.workspace_id=v.workspace_id AND t.id=v.staff_id JOIN health_registry.patients p ON p.workspace_id=v.workspace_id AND p.id=v.patient_id AND p.synthetic LEFT JOIN health_clinical.journal_notes j ON j.workspace_id=v.workspace_id AND j.id=v.journal_note_id WHERE v.workspace_id=$1 AND (v.case_id=$2 OR (v.starts_at AT TIME ZONE 'Europe/Copenhagen')::date=$3::date) ORDER BY v.starts_at DESC LIMIT 500",[workspace,selected?.id??null,date]);
+  const meds=await c.query("SELECT a.id,p.name,a.schedule_label,a.status FROM health_medication.orders a JOIN health_medication.products p ON p.workspace_id=a.workspace_id AND p.id=a.product_id WHERE a.workspace_id=$1 AND a.patient_id=$2 ORDER BY a.created_at DESC LIMIT 200",[workspace,selected?.patient_id??null]);
+  const administrations=await c.query("SELECT a.visit_id,a.order_id,a.outcome,p.name,to_char(a.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_homecare.administrations a JOIN health_medication.orders o ON o.workspace_id=a.workspace_id AND o.id=a.order_id JOIN health_medication.products p ON p.workspace_id=o.workspace_id AND p.id=o.product_id WHERE a.workspace_id=$1 AND a.case_id=$2 ORDER BY a.created_at DESC LIMIT 500",[workspace,selected?.id??null]);
+  const handovers=await c.query("SELECT a.id,a.admission_number,p.patient_number,p.given_name||' '||p.family_name AS patient,to_char(a.discharged_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS discharged,h.id AS received,j.body FROM health_hospital.admissions a JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id AND p.synthetic LEFT JOIN health_homecare.handovers h ON h.workspace_id=a.workspace_id AND h.admission_id=a.id LEFT JOIN health_hospital.documents d ON d.workspace_id=a.workspace_id AND d.admission_id=a.id AND d.kind='discharge' LEFT JOIN health_clinical.journal_notes j ON j.workspace_id=d.workspace_id AND j.id=d.journal_note_id WHERE a.workspace_id=$1 AND a.status='discharged' ORDER BY a.discharged_at DESC LIMIT 100",[workspace]);
+  const notes=await c.query("SELECT j.body,to_char(j.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_clinical.journal_notes j WHERE j.workspace_id=$1 AND j.patient_id=$2 AND j.unit_id=$3 ORDER BY j.created_at DESC LIMIT 100",[workspace,selected?.patient_id??null,selected?.unit_id??null]);
+  await c.query("COMMIT");return {patients:patients.rows,units:units.rows,cases:cases.rows,selected,services:services.rows,routines:routines.rows,staff:staff.rows,visits:visits.rows,meds:meds.rows,administrations:administrations.rows,handovers:handovers.rows,notes:notes.rows,date,requestedPatient};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateCare(input:{kind:string;caseId:string;patient:string;unit:string;service:string;code:string;minutes:number;period:string;body:string;staff:string;date:string;visit:string;order:string;outcome:string;admission:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360008002)");
+  await c.query("SELECT pg_advisory_xact_lock(360014002)");
+  const audit=async(action:string,entity:string,k:any)=>c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,k.patient_id,entity,k.organization_id,k.unit_id]);
+  const safeBody=(limit:number)=>{const b=input.body.trim();if(b.length<1||b.length>limit||/\b\d{6}[- ]?\d{4}\b/.test(b))throw new Error("Invalid synthetic text");return b;};
+  let k:any;
+  if(input.kind==="open"){
+   const p=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient])).rows[0];
+   const u=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.id=u.organization_id AND o.workspace_id=u.workspace_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind='municipality'",[workspace,input.unit])).rows[0];if(!p||!u)throw new Error("Invalid case");
+   k=(await c.query("INSERT INTO health_homecare.cases(workspace_id,patient_id,organization_id,unit_id,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *",[workspace,p.id,u.organization_id,u.id,m.id])).rows[0];await audit("care.open",k.id,k);
+  }else{
+   k=(await c.query("SELECT k.* FROM health_homecare.cases k JOIN health_registry.patients p ON p.workspace_id=k.workspace_id AND p.id=k.patient_id AND p.synthetic AND p.active WHERE k.workspace_id=$1 AND k.id=$2",[workspace,input.caseId])).rows[0];if(!k)throw new Error("Invalid case");
+   const scope=[workspace,k.id,k.patient_id,k.organization_id,k.unit_id];
+   let entity:string=k.id;
+   if(input.kind==="service"){
+    if(!["SIM-personlig pleje","SIM-praktisk hjælp","SIM-sygepleje","SIM-medicingennemgang"].includes(input.code)||![15,30,45,60].includes(input.minutes))throw new Error("Invalid service");
+    entity=(await c.query("INSERT INTO health_homecare.services(workspace_id,case_id,patient_id,organization_id,unit_id,service_code,minutes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[...scope,input.code,input.minutes])).rows[0].id;
+   }else if(input.kind==="service_stop"){
+    const r=await c.query("UPDATE health_homecare.services SET active=false WHERE workspace_id=$1 AND case_id=$2 AND id=$3 AND active AND NOT EXISTS(SELECT 1 FROM health_homecare.visits v WHERE v.workspace_id=$1 AND v.service_id=$3 AND v.status IN ('planned','started')) RETURNING id",[workspace,k.id,input.service]);if(r.rowCount!==1)throw new Error("Pending visits");entity=r.rows[0].id;
+   }else if(input.kind==="routine"){
+    if(!["Morgen","Middag","Aften","Nat"].includes(input.period))throw new Error("Invalid period");
+    entity=(await c.query("INSERT INTO health_homecare.routines(workspace_id,case_id,patient_id,organization_id,unit_id,period,body) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(workspace_id,case_id,period) DO UPDATE SET body=excluded.body,updated_at=now() RETURNING id",[...scope,input.period,safeBody(2000)])).rows[0].id;
+   }else if(input.kind==="plan"){
+    if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(input.date))throw new Error("Invalid time");
+    const s=(await c.query("SELECT id,minutes FROM health_homecare.services WHERE workspace_id=$1 AND case_id=$2 AND id=$3 AND active",[workspace,k.id,input.service])).rows[0];
+    const st=(await c.query("SELECT id FROM health_identity.staff WHERE workspace_id=$1 AND id=$2 AND organization_id=$3 AND unit_id=$4 AND active AND profession IN ('care_worker','nurse','care_planner')",[workspace,input.staff,k.organization_id,k.unit_id])).rows[0];if(!s||!st)throw new Error("Invalid planning");
+    const b=(await c.query("WITH x AS (SELECT $4::text::timestamp AT TIME ZONE 'Europe/Copenhagen' AS t) SELECT to_char(x.t AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD\"T\"HH24:MI')=$4::text AS valid, EXISTS(SELECT 1 FROM health_homecare.visits v WHERE v.workspace_id=$1 AND (v.staff_id=$2 OR v.patient_id=$3) AND v.status<>'cancelled' AND v.starts_at<x.t+make_interval(mins=>$5::int) AND v.ends_at>x.t) AS busy FROM x",[workspace,st.id,k.patient_id,input.date,s.minutes])).rows[0];if(!b.valid||b.busy)throw new Error("Time unavailable");
+    entity=(await c.query("INSERT INTO health_homecare.visits(workspace_id,case_id,patient_id,organization_id,unit_id,service_id,staff_id,starts_at,ends_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8::timestamp AT TIME ZONE 'Europe/Copenhagen',($8::timestamp AT TIME ZONE 'Europe/Copenhagen')+make_interval(mins=>$9::int)) RETURNING id",[...scope,s.id,st.id,input.date,s.minutes])).rows[0].id;
+   }else if(input.kind==="handover"){
+    const a=(await c.query("SELECT id FROM health_hospital.admissions WHERE workspace_id=$1 AND id=$2 AND patient_id=$3 AND status='discharged'",[workspace,input.admission,k.patient_id])).rows[0];if(!a)throw new Error("Invalid discharge");
+    entity=(await c.query("INSERT INTO health_homecare.handovers(workspace_id,case_id,patient_id,organization_id,unit_id,admission_id,received_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[...scope,a.id,m.id])).rows[0].id;
+   }else if(input.kind==="note"){
+    entity=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,k.patient_id,k.organization_id,k.unit_id,m.id,"SIM-omsorgsnotat: "+safeBody(3900)])).rows[0].id;
+    await audit("journal.create",entity,k);
+   }else{
+    const v=(await c.query("SELECT * FROM health_homecare.visits WHERE workspace_id=$1 AND case_id=$2 AND id=$3 FOR UPDATE",[workspace,k.id,input.visit])).rows[0];if(!v)throw new Error("Invalid visit");entity=v.id;
+    if(input.kind==="start"&&v.status==="planned"){await c.query("UPDATE health_homecare.visits SET status='started',started_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,v.id]);}
+    else if(input.kind==="cancel"&&v.status==="planned"){await c.query("UPDATE health_homecare.visits SET status='cancelled',closed_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,v.id]);}
+    else if(input.kind==="complete"&&v.status==="started"){
+     const j=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,k.patient_id,k.organization_id,k.unit_id,m.id,"SIM-besøgsnotat: "+safeBody(3900)])).rows[0];
+     await c.query("UPDATE health_homecare.visits SET status='completed',closed_at=now(),journal_note_id=$3 WHERE workspace_id=$1 AND id=$2",[workspace,v.id,j.id]);await audit("journal.create",j.id,k);
+    }else if(input.kind==="medication"&&v.status==="started"){
+     if(!["SIM-registreret","SIM-ikke udført"].includes(input.outcome))throw new Error("Invalid outcome");
+     const o=(await c.query("SELECT id FROM health_medication.orders WHERE workspace_id=$1 AND id=$2 AND patient_id=$3 AND status='active'",[workspace,input.order,k.patient_id])).rows[0];if(!o)throw new Error("Inactive order");
+     entity=(await c.query("INSERT INTO health_homecare.administrations(workspace_id,case_id,patient_id,organization_id,unit_id,visit_id,order_id,outcome,actor_membership_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",[...scope,v.id,o.id,input.outcome,m.id])).rows[0].id;
+    }else throw new Error("Invalid state");
+   }
+   await audit("care."+input.kind,entity,k);
+  }
+  await c.query("COMMIT");return k.id as string;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}

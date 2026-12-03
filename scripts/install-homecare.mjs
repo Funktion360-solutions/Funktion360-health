@@ -1,0 +1,37 @@
+import pg from "pg";
+import { readFile } from "node:fs/promises";
+if(process.env.HEALTH_INSTALL_HOMECARE!=="yes")throw new Error("Explicit migration opt-in required");
+if(process.env.DB_HOST!=="pgsql1.simply.com"||process.env.DB_NAME!=="akselslot_dk_db_funktion360_health")throw new Error("Unexpected target");
+const c=new pg.Client({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,...(process.env.DB_CA_CERT?{ca:process.env.DB_CA_CERT}:{})},connectionTimeoutMillis:5000,statement_timeout:20000,query_timeout:25000});
+try {
+ await c.connect();await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360014001)");
+ const db=await c.query("SELECT current_database() name");if(db.rows[0].name!==process.env.DB_NAME)throw new Error("Wrong target");
+ const s=await c.query("SELECT nspname FROM pg_namespace WHERE nspname='health_homecare'");
+ if(s.rowCount===0)await c.query(await readFile(new URL("../database/010_homecare.sql",import.meta.url),"utf8"));
+ const counts=await c.query("SELECT count(*)::int tables,count(*) FILTER (WHERE rowsecurity)::int rls FROM pg_tables WHERE left(schemaname,7)='health_'");
+ if(counts.rows[0].tables!==43||counts.rows[0].rls!==43)throw new Error("Unexpected table state");
+ const w="f3600000-0000-4000-8000-000000000001";
+ const m=(await c.query("SELECT m.id FROM health_identity.memberships m JOIN health_identity.accounts a ON a.id=m.user_id WHERE m.workspace_id=$1 AND a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND a.active AND m.active AND m.role='owner'",[w])).rows[0];
+ const u=(await c.query("SELECT s.id AS staff_id,s.unit_id,s.organization_id FROM health_identity.staff s JOIN health_organization.organizations o ON o.id=s.organization_id AND o.workspace_id=s.workspace_id WHERE s.workspace_id=$1 AND o.kind='municipality' AND s.active AND s.unit_id IS NOT NULL LIMIT 1",[w])).rows[0];
+ const h=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.id=u.organization_id AND o.workspace_id=u.workspace_id WHERE u.workspace_id=$1 AND o.kind='hospital' LIMIT 1",[w])).rows[0];
+ const product=(await c.query("SELECT id FROM health_medication.products WHERE workspace_id=$1 LIMIT 1",[w])).rows[0];
+ if(!m||!u||!h||!product)throw new Error("Missing fixtures");
+ await c.query("SAVEPOINT care_smoke");
+ const patient=(await c.query("INSERT INTO health_registry.patients(workspace_id,patient_number,given_name,family_name,birth_date) VALUES($1,'SIM-999999999992','Testpatient','Care smoke','2000-01-01') RETURNING id",[w])).rows[0].id;
+ const k=(await c.query("INSERT INTO health_homecare.cases(workspace_id,patient_id,organization_id,unit_id,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id",[w,patient,u.organization_id,u.unit_id,m.id])).rows[0].id;
+ const scope=[w,k,patient,u.organization_id,u.unit_id];
+ const svc=(await c.query("INSERT INTO health_homecare.services(workspace_id,case_id,patient_id,organization_id,unit_id,service_code,minutes) VALUES($1,$2,$3,$4,$5,'SIM-personlig pleje',30) RETURNING id",scope)).rows[0].id;
+ await c.query("INSERT INTO health_homecare.routines(workspace_id,case_id,patient_id,organization_id,unit_id,period,body) VALUES($1,$2,$3,$4,$5,'Morgen','SIM plan')",scope);
+ const v=(await c.query("INSERT INTO health_homecare.visits(workspace_id,case_id,patient_id,organization_id,unit_id,service_id,staff_id,starts_at,ends_at,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()+interval '30 minutes','started',now()) RETURNING id",[...scope,svc,u.staff_id])).rows[0].id;
+ const med=(await c.query("INSERT INTO health_medication.orders(workspace_id,patient_id,organization_id,unit_id,author_membership_id,product_id,schedule_label) VALUES($1,$2,$3,$4,$5,$6,'SIM-A') RETURNING id",[w,patient,h.organization_id,h.id,m.id,product.id])).rows[0].id;
+ await c.query("INSERT INTO health_homecare.administrations(workspace_id,case_id,patient_id,organization_id,unit_id,visit_id,order_id,outcome,actor_membership_id) VALUES($1,$2,$3,$4,$5,$6,$7,'SIM-registreret',$8)",[...scope,v,med,m.id]);
+ const j=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,'SIM care smoke') RETURNING id",[w,patient,u.organization_id,u.unit_id,m.id])).rows[0].id;
+ await c.query("UPDATE health_homecare.visits SET status='completed',closed_at=now(),journal_note_id=$2 WHERE id=$1",[v,j]);
+ const adm=(await c.query("INSERT INTO health_hospital.admissions(workspace_id,patient_id,organization_id,author_membership_id,admission_number,reason,status,discharged_at) VALUES($1,$2,$3,$4,'SIM-IND-'||upper(replace(gen_random_uuid()::text,'-','')),'Observation','discharged',now()) RETURNING id",[w,patient,h.organization_id,m.id])).rows[0].id;
+ await c.query("INSERT INTO health_homecare.handovers(workspace_id,case_id,patient_id,organization_id,unit_id,admission_id,received_by) VALUES($1,$2,$3,$4,$5,$6,$7)",[...scope,adm,m.id]);
+ await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,'care.complete',$3,$4,$5,$6)",[w,m.id,patient,v,u.organization_id,u.unit_id]);
+ const check=await c.query("SELECT count(*)::int n FROM health_homecare.visits v JOIN health_homecare.administrations a ON a.visit_id=v.id JOIN health_homecare.handovers h ON h.case_id=v.case_id JOIN health_clinical.journal_notes j ON j.id=v.journal_note_id JOIN health_audit.events e ON e.entity_id=v.id WHERE v.id=$1 AND v.status='completed'",[v]);if(check.rows[0].n!==1)throw new Error("Verification failed");
+ await c.query("ROLLBACK TO SAVEPOINT care_smoke");
+ const staff=await c.query("SELECT count(*)::int staff FROM health_identity.staff s JOIN health_organization.organizations o ON o.workspace_id=s.workspace_id AND o.id=s.organization_id WHERE s.workspace_id=$1 AND o.kind='municipality' AND s.active",[w]);
+ await c.query("COMMIT");console.log("[homecare] COMMITTED: "+JSON.stringify({...counts.rows[0],...staff.rows[0],caseServiceRoutineVisitMedicationHandoverJournalAudit:"PASS (rolled back)"}));
+}catch(e){await c.query("ROLLBACK").catch(()=>{});console.error("[homecare] FAILED: "+(typeof e.code==="string"&&/^[A-Z0-9_]{1,60}$/.test(e.code)?e.code:"VERIFICATION_FAILED"));process.exitCode=1;}finally{await c.end().catch(()=>{});}

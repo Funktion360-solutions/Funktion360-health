@@ -1,6 +1,6 @@
 {
   "name": "funktion360-health",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -16,7 +16,8 @@
     "db:install-hospital": "node scripts/install-hospital.mjs",
     "db:install-emergency": "node scripts/install-emergency.mjs",
     "db:install-laboratory": "node scripts/install-laboratory.mjs",
-    "db:install-radiology": "node scripts/install-radiology.mjs"
+    "db:install-radiology": "node scripts/install-radiology.mjs",
+    "db:install-homecare": "node scripts/install-homecare.mjs"
   },
   "dependencies": {
     "next": "16.4.6",
