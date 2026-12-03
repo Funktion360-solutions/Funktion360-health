@@ -1,0 +1,7 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {HealthCoreClient,HealthCoreError} from "../src/index.mjs";
+const token="hc_"+"A".repeat(43);
+test("SDK uses HTTPS authorization and no redirects",async()=>{let observed;const client=new HealthCoreClient({baseUrl:"https://api.example.test",serviceToken:token,fetchImpl:async(url,options)=>{observed={url,options};return new Response(JSON.stringify({data:{allowed:true}}),{status:200})}});assert.equal((await client.getEntitlement("id","medica-epj","journal")).allowed,true);assert.equal(observed.url,"https://api.example.test/v1/organizations/id/entitlements/medica-epj/journal");assert.equal(observed.options.headers.authorization,"Bearer "+token);assert.equal(observed.options.redirect,"error");});
+test("SDK rejects insecure origins and malformed credentials",()=>{assert.throws(()=>new HealthCoreClient({baseUrl:"http://example.test",serviceToken:token}));assert.throws(()=>new HealthCoreClient({baseUrl:"https://example.test",serviceToken:"wrong"}));});
+test("SDK surfaces server error code",async()=>{const client=new HealthCoreClient({baseUrl:"https://api.example.test",serviceToken:token,fetchImpl:async()=>new Response(JSON.stringify({error:{code:"NOT_FOUND",requestId:"req"}}),{status:404})});await assert.rejects(()=>client.getOrganization("id"),e=>e instanceof HealthCoreError&&e.status===404&&e.requestId==="req");});
