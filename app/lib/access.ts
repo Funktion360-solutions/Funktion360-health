@@ -106,3 +106,59 @@ export async function mutatePractice(input:{kind:string;id:string;patient:string
   await c.query("COMMIT");
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getMedicationData(requested:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  const m=await owner(c);if(!m){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT id,patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const selected=patients.rows.find(p=>p.number===requested)||patients.rows[0];
+  const products=await c.query("SELECT id,product_code,name,form_label FROM health_medication.products WHERE workspace_id=$1 AND active ORDER BY product_code",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind IN ('practice','hospital') ORDER BY o.name,u.name",[workspace]);
+  const orders=await c.query("SELECT a.id,a.schedule_label,a.status,a.created_at::text AS recorded,p.product_code,p.name,p.form_label,o.name AS organization,u.name AS unit FROM health_medication.orders a JOIN health_medication.products p ON p.workspace_id=a.workspace_id AND p.id=a.product_id JOIN health_organization.organizations o ON o.workspace_id=a.workspace_id AND o.id=a.organization_id JOIN health_organization.units u ON u.workspace_id=a.workspace_id AND u.id=a.unit_id WHERE a.workspace_id=$1 AND a.patient_id=$2 ORDER BY a.created_at DESC LIMIT 500",[workspace,selected?.id??null]);
+  const prescriptions=await c.query("SELECT r.id,r.order_id,r.prescription_number,r.status,r.issued_at::text AS recorded,r.replaces_id,p.name FROM health_medication.prescriptions r JOIN health_medication.orders a ON a.workspace_id=r.workspace_id AND a.id=r.order_id JOIN health_medication.products p ON p.workspace_id=a.workspace_id AND p.id=a.product_id WHERE r.workspace_id=$1 AND r.patient_id=$2 ORDER BY r.issued_at DESC LIMIT 500",[workspace,selected?.id??null]);
+  const history=await c.query("SELECT action,created_at::text AS recorded FROM health_audit.events WHERE workspace_id=$1 AND patient_id=$2 AND (action LIKE 'medication.%' OR action LIKE 'prescription.%') ORDER BY created_at DESC LIMIT 100",[workspace,selected?.id??null]);
+  await c.query("COMMIT");
+  return {patients:patients.rows.map(p=>({number:String(p.number),name:String(p.name)})),selected:selected?{number:String(selected.number),name:String(selected.name)}:null,products:products.rows.map(p=>({id:String(p.id),code:String(p.product_code),name:String(p.name),form:String(p.form_label)})),units:units.rows.map(u=>({id:String(u.id),name:String(u.name)})),orders:orders.rows.map(o=>({id:String(o.id),schedule:String(o.schedule_label),status:String(o.status),recorded:String(o.recorded),code:String(o.product_code),name:String(o.name),form:String(o.form_label),organization:String(o.organization),unit:String(o.unit)})),prescriptions:prescriptions.rows.map(r=>({id:String(r.id),orderId:String(r.order_id),number:String(r.prescription_number),status:String(r.status),recorded:String(r.recorded),replaces:r.replaces_id?String(r.replaces_id):null,name:String(r.name)})),history:history.rows.map(e=>({action:String(e.action),recorded:String(e.recorded)}))};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateMedication(input:{kind:string;patient:string;order:string;product:string;unit:string;schedule:string;prescription:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360008002)");
+  const p=await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient]);if(p.rowCount!==1)throw new Error("Invalid patient");
+  const patient=p.rows[0].id;
+  const audit=async(action:string,entity:string,o:{organization_id:string;unit_id:string})=>c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,patient,entity,o.organization_id,o.unit_id]);
+  if(input.kind==="create"){
+   if(!["SIM-A","SIM-B","SIM-C"].includes(input.schedule))throw new Error("Invalid simulation code");
+   const u=await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind IN ('practice','hospital')",[workspace,input.unit]);if(u.rowCount!==1)throw new Error("Invalid department");
+   const product=await c.query("SELECT id FROM health_medication.products WHERE workspace_id=$1 AND id=$2 AND active",[workspace,input.product]);if(product.rowCount!==1)throw new Error("Invalid product");
+   const o=await c.query("INSERT INTO health_medication.orders(workspace_id,patient_id,product_id,organization_id,unit_id,author_membership_id,schedule_label) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,organization_id,unit_id",[workspace,patient,product.rows[0].id,u.rows[0].organization_id,u.rows[0].id,m.id,input.schedule]);await audit("medication.create",o.rows[0].id,o.rows[0]);
+  }else{
+   const r=await c.query("SELECT a.* FROM health_medication.orders a WHERE a.workspace_id=$1 AND a.id=$2 AND a.patient_id=$3 FOR UPDATE",[workspace,input.order,patient]);if(r.rowCount!==1)throw new Error("Invalid order");const o=r.rows[0];
+   if(["pause","resume","stop"].includes(input.kind)){
+    const allowed:Record<string,string[]>={pause:["active"],resume:["paused"],stop:["active","paused"]};if(!allowed[input.kind].includes(o.status))throw new Error("Invalid state");
+    const states:Record<string,string>={pause:"paused",resume:"active",stop:"stopped"};
+    await c.query("UPDATE health_medication.orders SET status=$3,updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,o.id,states[input.kind]]);
+    if(input.kind!=="resume"){const cancelled=await c.query("UPDATE health_medication.prescriptions SET status='cancelled',updated_at=now() WHERE workspace_id=$1 AND order_id=$2 AND status='open' RETURNING id",[workspace,o.id]);for(const row of cancelled.rows)await audit("prescription.cancel",row.id,o);}
+    await audit("medication."+input.kind,o.id,o);
+   }else if(["issue","renew","cancel"].includes(input.kind)){
+    let previous:string|null=null;
+    if(input.kind!=="issue"){
+     const rx=await c.query("SELECT id,status FROM health_medication.prescriptions WHERE workspace_id=$1 AND order_id=$2 AND id=$3 FOR UPDATE",[workspace,o.id,input.prescription]);if(rx.rowCount!==1||rx.rows[0].status!=="open")throw new Error("Invalid prescription");previous=rx.rows[0].id;
+    }
+    if(input.kind==="cancel"){await c.query("UPDATE health_medication.prescriptions SET status='cancelled',updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,previous]);await audit("prescription.cancel",previous!,o);}
+    else{
+     if(o.status!=="active")throw new Error("Inactive order");
+     if(input.kind==="renew")await c.query("UPDATE health_medication.prescriptions SET status='replaced',updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,previous]);
+     const rx=await c.query("INSERT INTO health_medication.prescriptions(workspace_id,order_id,patient_id,organization_id,unit_id,author_membership_id,prescription_number,replaces_id) VALUES($1,$2,$3,$4,$5,$6,'SIM-RX-'||upper(replace(gen_random_uuid()::text,'-','')),$7) RETURNING id",[workspace,o.id,patient,o.organization_id,o.unit_id,m.id,previous]);await audit("prescription."+input.kind,rx.rows[0].id,o);
+    }
+   }else throw new Error("Invalid operation");
+  }
+  await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
