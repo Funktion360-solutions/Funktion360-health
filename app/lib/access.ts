@@ -707,3 +707,5 @@ export async function getEmployeeData(requested:string){
  await c.query("COMMIT");return {name:a.display_name,roles:roles.rows.map(r=>String(r.role_code)),unit:units.rows[0],patients:patients.rows,selected,notes,canRead};
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getWorkspaceRole(){const c=await getPool().connect();try{const a=await identity(c);return a?.role==="owner"?"owner":a?.role==="viewer"?"viewer":null;}finally{c.release();}}
