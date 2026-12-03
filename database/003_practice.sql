@@ -20,7 +20,7 @@ create table health_practice.consultations (
  author_membership_id uuid not null,started_at timestamptz not null default now(),completed_at timestamptz,
  journal_note_id uuid references health_clinical.journal_notes(id),
  unique(workspace_id,appointment_id),unique(journal_note_id),
- check((completed_at is null and journal_note_id is null) or (completed_at>=started_at and journal_note_id is not null)),
+ check((completed_at is null and journal_note_id is null) or (completed_at is not null and completed_at>=started_at and journal_note_id is not null)),
  foreign key(workspace_id,appointment_id,patient_id,organization_id,unit_id) references health_practice.appointments(workspace_id,id,patient_id,organization_id,unit_id),
  foreign key(workspace_id,author_membership_id) references health_identity.memberships(workspace_id,id)
 );
