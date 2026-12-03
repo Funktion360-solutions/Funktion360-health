@@ -333,3 +333,59 @@ export async function mutateEmergency(input:{kind:string;patient:string;unit:str
   await c.query("COMMIT");return id;
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getLaboratoryData(requested:string,requestedPatient:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name,o.kind FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind IN ('practice','hospital','laboratory') ORDER BY o.name,u.name",[workspace]);
+  const tests=await c.query("SELECT id,code,name,specimen FROM health_laboratory.tests WHERE workspace_id=$1 AND active ORDER BY code",[workspace]);
+  const orders=await c.query("SELECT q.id,q.requisition_number AS number,q.status,q.test_id,t.name AS test,t.code,t.specimen,p.patient_number,p.given_name||' '||p.family_name AS patient,u.name AS sender,l.name AS lab,s.barcode,r.value::text AS value,r.source,to_char(q.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS created,to_char(r.validated_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS validated FROM health_laboratory.requisitions q JOIN health_registry.patients p ON p.workspace_id=q.workspace_id AND p.id=q.patient_id AND p.synthetic JOIN health_laboratory.tests t ON t.workspace_id=q.workspace_id AND t.id=q.test_id JOIN health_organization.units u ON u.workspace_id=q.workspace_id AND u.id=q.unit_id JOIN health_organization.units l ON l.workspace_id=q.workspace_id AND l.id=q.lab_unit_id LEFT JOIN health_laboratory.specimens s ON s.workspace_id=q.workspace_id AND s.requisition_id=q.id LEFT JOIN health_laboratory.results r ON r.workspace_id=q.workspace_id AND r.requisition_id=q.id WHERE q.workspace_id=$1 ORDER BY (q.status IN ('ordered','received','analyzed')) DESC,q.created_at DESC LIMIT 500",[workspace]);
+  const selected=orders.rows.find(x=>x.id===requested)||orders.rows.find(x=>x.patient_number===requestedPatient)||orders.rows[0]||null;
+  const history=await c.query("SELECT t.code,t.name,r.value::text AS value,to_char(r.validated_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_laboratory.results r JOIN health_laboratory.requisitions q ON q.workspace_id=r.workspace_id AND q.id=r.requisition_id JOIN health_laboratory.tests t ON t.workspace_id=q.workspace_id AND t.id=q.test_id JOIN health_registry.patients p ON p.workspace_id=q.workspace_id AND p.id=q.patient_id AND p.synthetic WHERE r.workspace_id=$1 AND p.patient_number=$2 AND q.test_id=$3 AND r.validated_at IS NOT NULL ORDER BY r.validated_at DESC LIMIT 30",[workspace,selected?.patient_number??requestedPatient,selected?.test_id??null]);
+  await c.query("COMMIT");return {patients:patients.rows,units:units.rows,tests:tests.rows,orders:orders.rows,selected,history:history.rows,requestedPatient};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateLaboratory(input:{kind:string;patient:string;unit:string;lab:string;test:string;order:string;barcode:string;value:string;source:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360012002)");
+  const audit=async(action:string,patient:string,entity:string,organization:string,unit:string)=>c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,patient,entity,organization,unit]);
+  let id:string;
+  if(input.kind==="order"){
+   const u=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind IN ('practice','hospital')",[workspace,input.unit])).rows[0];
+   const lab=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind='laboratory'",[workspace,input.lab])).rows[0];
+   const p=(await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient])).rows[0];
+   const t=(await c.query("SELECT id FROM health_laboratory.tests WHERE workspace_id=$1 AND id=$2 AND active",[workspace,input.test])).rows[0];if(!u||!lab||!p||!t)throw new Error("Invalid requisition");
+   id=(await c.query("INSERT INTO health_laboratory.requisitions(workspace_id,patient_id,organization_id,unit_id,lab_organization_id,lab_unit_id,author_membership_id,test_id,requisition_number) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'SIM-REQ-'||upper(replace(gen_random_uuid()::text,'-',''))) RETURNING id",[workspace,p.id,u.organization_id,u.id,lab.organization_id,lab.id,m.id,t.id])).rows[0].id;
+   await audit("lab.order",p.id,id,u.organization_id,u.id);
+  }else{
+   const q=(await c.query("SELECT q.*,t.name AS test,t.code FROM health_laboratory.requisitions q JOIN health_laboratory.tests t ON t.workspace_id=q.workspace_id AND t.id=q.test_id JOIN health_registry.patients p ON p.workspace_id=q.workspace_id AND p.id=q.patient_id AND p.synthetic AND p.active WHERE q.workspace_id=$1 AND q.id=$2 FOR UPDATE OF q",[workspace,input.order])).rows[0];if(!q)throw new Error("Invalid requisition");id=q.id;
+   const scope=[workspace,id,q.patient_id,q.lab_organization_id,q.lab_unit_id];
+   let status:string;
+   if(input.kind==="receive"&&q.status==="ordered"){
+    await c.query("INSERT INTO health_laboratory.specimens(workspace_id,requisition_id,patient_id,lab_organization_id,lab_unit_id,received_by,barcode) VALUES($1,$2,$3,$4,$5,$6,'SIM-TUBE-'||upper(replace(gen_random_uuid()::text,'-','')))",[...scope,m.id]);status="received";
+   }else if(input.kind==="analyze"&&q.status==="received"){
+    const s=(await c.query("SELECT id FROM health_laboratory.specimens WHERE workspace_id=$1 AND requisition_id=$2 AND barcode=$3",[workspace,id,input.barcode.trim().toUpperCase()])).rows[0];if(!s)throw new Error("Wrong specimen barcode");
+    if(!["manual","simulator"].includes(input.source))throw new Error("Invalid source");
+    const value=input.source==="simulator"?(randomBytes(2).readUInt16BE(0)%10001)/100:Number(input.value);
+    if(input.source==="manual"&&!/^\d{1,4}(\.\d{1,2})?$/.test(input.value)||!Number.isFinite(value)||value<0||value>9999)throw new Error("Invalid synthetic result");
+    await c.query("INSERT INTO health_laboratory.results(workspace_id,requisition_id,patient_id,lab_organization_id,lab_unit_id,specimen_id,analyzed_by,value,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",[...scope,s.id,m.id,value,input.source]);status="analyzed";
+   }else if(input.kind==="validate"&&q.status==="analyzed"){
+    const r=(await c.query("SELECT id,value::text AS value FROM health_laboratory.results WHERE workspace_id=$1 AND requisition_id=$2 AND validated_at IS NULL FOR UPDATE",[workspace,id])).rows[0];if(!r)throw new Error("Invalid result");
+    const j=(await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,q.patient_id,q.lab_organization_id,q.lab_unit_id,m.id,"SIM-laboratoriesvar: "+q.test+" ("+q.code+") = "+r.value+" SIM-enhed. Fiktivt resultat uden klinisk betydning."])).rows[0];
+    await c.query("UPDATE health_laboratory.results SET validated_at=now(),validated_by=$3,journal_note_id=$4 WHERE workspace_id=$1 AND id=$2",[workspace,r.id,m.id,j.id]);status="validated";
+    await audit("journal.create",q.patient_id,j.id,q.lab_organization_id,q.lab_unit_id);
+   }else if(input.kind==="cancel"&&q.status==="ordered"){status="cancelled";}
+   else throw new Error("Invalid state");
+   await c.query("UPDATE health_laboratory.requisitions SET status=$3,updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,id,status]);
+   await audit("lab."+input.kind,q.patient_id,id,q.lab_organization_id,q.lab_unit_id);
+  }
+  await c.query("COMMIT");return id;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
