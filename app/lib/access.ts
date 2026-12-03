@@ -528,3 +528,49 @@ export async function mutateCare(input:{kind:string;caseId:string;patient:string
   await c.query("COMMIT");return k.id as string;
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getIntegrationData(requested:string,filter:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const gateways=await c.query("SELECT code,label,enabled FROM health_integration.gateways WHERE workspace_id=$1 ORDER BY code",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name,o.kind FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 ORDER BY name",[workspace]);
+  const counts=await c.query("SELECT status,count(*)::int n FROM health_integration.messages WHERE workspace_id=$1 GROUP BY status",[workspace]);
+  const messages=await c.query("SELECT m.id,m.message_number,m.gateway_code,m.kind,m.status,m.attempts,m.last_error,m.source_entity_id,p.patient_number,s.name AS sender,r.name AS recipient,to_char(m.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS created FROM health_integration.messages m JOIN health_organization.units s ON s.workspace_id=m.workspace_id AND s.id=m.sender_unit_id JOIN health_organization.units r ON r.workspace_id=m.workspace_id AND r.id=m.recipient_unit_id LEFT JOIN health_registry.patients p ON p.workspace_id=m.workspace_id AND p.id=m.patient_id AND p.synthetic WHERE m.workspace_id=$1 AND ($2='' OR m.status=$2) ORDER BY m.created_at DESC LIMIT 200",[workspace,["queued","failed","delivered","acknowledged"].includes(filter)?filter:""]);
+  const selected=messages.rows.find(m=>m.id===requested)||messages.rows[0]||null;
+  const events=await c.query("SELECT e.id::text,e.action,e.detail,e.gateway_code,m.message_number,to_char(e.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_integration.events e LEFT JOIN health_integration.messages m ON m.workspace_id=e.workspace_id AND m.id=e.message_id WHERE e.workspace_id=$1 ORDER BY e.id DESC LIMIT 100",[workspace]);
+  const discharges=await c.query("SELECT a.id,p.patient_number,p.given_name||' '||p.family_name AS patient,a.admission_number FROM health_hospital.admissions a JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id AND p.synthetic JOIN health_hospital.documents d ON d.workspace_id=a.workspace_id AND d.admission_id=a.id AND d.kind='discharge' WHERE a.workspace_id=$1 AND a.status='discharged' ORDER BY a.discharged_at DESC LIMIT 100",[workspace]);
+  await c.query("COMMIT");return {gateways:gateways.rows,units:units.rows,counts:counts.rows,messages:messages.rows,selected,events:events.rows,discharges:discharges.rows};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateIntegration(input:{kind:string;gateway:string;sender:string;recipient:string;message:string;admission:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT pg_advisory_xact_lock(360015002)");
+  let message=input.message;
+  if(["dispatch","retry","acknowledge"].includes(input.kind)){
+   await c.query("SELECT health_integration.transition($1,$2,$3,$4)",[workspace,message,m.id,input.kind]);
+  }else if(["enable","disable"].includes(input.kind)){
+   const r=await c.query("UPDATE health_integration.gateways SET enabled=$3,updated_at=now() WHERE workspace_id=$1 AND code=$2 RETURNING code",[workspace,input.gateway,input.kind==="enable"]);if(r.rowCount!==1)throw new Error("Invalid gateway");
+   await c.query("INSERT INTO health_integration.events(workspace_id,gateway_code,actor_membership_id,action,detail) VALUES($1,$2,$3,$4,$5)",[workspace,input.gateway,m.id,input.kind,input.kind==="enable"?"SIM-gateway aktiveret":"SIM-gateway pauseret"]);
+  }else if(["test","handover"].includes(input.kind)){
+   const recipient=(await c.query("SELECT u.id,u.organization_id,o.kind FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2",[workspace,input.recipient])).rows[0];if(!recipient)throw new Error("Invalid recipient");
+   let sender:any,patient:string|null=null,entity:string|null=null,kind="test",gateway=input.gateway;
+   if(input.kind==="handover"){
+    if(recipient.kind!=="municipality")throw new Error("Invalid municipality");
+    const a=(await c.query("SELECT a.id,a.patient_id,a.organization_id,d.unit_id FROM health_hospital.admissions a JOIN health_hospital.documents d ON d.workspace_id=a.workspace_id AND d.admission_id=a.id AND d.kind='discharge' JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id AND p.synthetic WHERE a.workspace_id=$1 AND a.id=$2 AND a.status='discharged'",[workspace,input.admission])).rows[0];if(!a)throw new Error("Invalid discharge");
+    sender={id:a.unit_id,organization_id:a.organization_id};patient=a.patient_id;entity=a.id;kind="hospital.discharge";gateway="SIM-MEDCOM";
+   }else{
+    sender=(await c.query("SELECT id,organization_id FROM health_organization.units WHERE workspace_id=$1 AND id=$2",[workspace,input.sender])).rows[0];if(!sender)throw new Error("Invalid sender");
+   }
+   if(sender.id===recipient.id)throw new Error("Same unit");
+   const r=await c.query("INSERT INTO health_integration.messages(workspace_id,gateway_code,kind,patient_id,source_entity_id,sender_organization_id,sender_unit_id,recipient_organization_id,recipient_unit_id,message_number) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'SIM-MSG-'||upper(replace(gen_random_uuid()::text,'-',''))) RETURNING id",[workspace,gateway,kind,patient,entity,sender.organization_id,sender.id,recipient.organization_id,recipient.id]);message=r.rows[0].id;
+   await c.query("INSERT INTO health_integration.events(workspace_id,message_id,gateway_code,actor_membership_id,action,detail) VALUES($1,$2,$3,$4,'enqueue',$5)",[workspace,message,gateway,m.id,kind==="test"?"Intern testbesked":"Manuel udskrivningsadvisering"]);
+  }else throw new Error("Invalid action");
+  await c.query("COMMIT");return message;
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}

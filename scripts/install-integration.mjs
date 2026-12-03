@@ -1,0 +1,32 @@
+import pg from "pg";
+import { readFile } from "node:fs/promises";
+if(process.env.HEALTH_INSTALL_INTEGRATION!=="yes")throw new Error("Explicit migration opt-in required");
+if(process.env.DB_HOST!=="pgsql1.simply.com"||process.env.DB_NAME!=="akselslot_dk_db_funktion360_health")throw new Error("Unexpected target");
+const c=new pg.Client({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,...(process.env.DB_CA_CERT?{ca:process.env.DB_CA_CERT}:{})},connectionTimeoutMillis:5000,statement_timeout:20000,query_timeout:25000});
+try {
+ await c.connect();await c.query("BEGIN");await c.query("SELECT pg_advisory_xact_lock(360015001)");
+ const db=await c.query("SELECT current_database() name");if(db.rows[0].name!==process.env.DB_NAME)throw new Error("Wrong target");
+ const s=await c.query("SELECT nspname FROM pg_namespace WHERE nspname='health_integration'");
+ if(s.rowCount===0)await c.query(await readFile(new URL("../database/011_integration.sql",import.meta.url),"utf8"));
+ const counts=await c.query("SELECT count(*)::int tables,count(*) FILTER (WHERE rowsecurity)::int rls FROM pg_tables WHERE left(schemaname,7)='health_'");
+ if(counts.rows[0].tables!==46||counts.rows[0].rls!==46)throw new Error("Unexpected table state");
+ const w="f3600000-0000-4000-8000-000000000001";
+ const m=(await c.query("SELECT m.id FROM health_identity.memberships m JOIN health_identity.accounts a ON a.id=m.user_id WHERE m.workspace_id=$1 AND a.provider='bootstrap' AND a.provider_subject='simulation-admin' AND a.active AND m.active AND m.role='owner'",[w])).rows[0];
+ const unit=async kind=>(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.id=u.organization_id AND o.workspace_id=u.workspace_id WHERE u.workspace_id=$1 AND o.kind=$2 LIMIT 1",[w,kind])).rows[0];
+ const sender=await unit("practice"),lab=await unit("laboratory");
+ const t=(await c.query("SELECT id FROM health_laboratory.tests WHERE workspace_id=$1 LIMIT 1",[w])).rows[0];
+ if(!m||!sender||!lab||!t)throw new Error("Missing fixtures");
+ await c.query("SAVEPOINT integration_smoke");
+ const patient=(await c.query("INSERT INTO health_registry.patients(workspace_id,patient_number,given_name,family_name,birth_date) VALUES($1,'SIM-999999999991','Testpatient','Integration smoke','2000-01-01') RETURNING id",[w])).rows[0].id;
+ const q=(await c.query("INSERT INTO health_laboratory.requisitions(workspace_id,patient_id,organization_id,unit_id,lab_organization_id,lab_unit_id,author_membership_id,test_id,requisition_number,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'SIM-REQ-'||upper(replace(gen_random_uuid()::text,'-','')),'validated') RETURNING id",[w,patient,sender.organization_id,sender.id,lab.organization_id,lab.id,m.id,t.id])).rows[0].id;
+ await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,'lab.validate',$3,$4,$5,$6)",[w,m.id,patient,q,lab.organization_id,lab.id]);
+ const msg=(await c.query("SELECT id,status,recipient_unit_id FROM health_integration.messages WHERE workspace_id=$1 AND source_entity_id=$2",[w,q])).rows[0];
+ if(!msg||msg.status!=="queued"||msg.recipient_unit_id!==sender.id)throw new Error("Outbox trigger failed");
+ const step=async(op,expected)=>{const a=await c.query("SELECT health_integration.transition($1,$2,$3,$4) AS status",[w,msg.id,m.id,op]);if(a.rows[0].status!==expected)throw new Error("Transition failed");};
+ await c.query("UPDATE health_integration.gateways SET enabled=false WHERE workspace_id=$1 AND code='SIM-MEDCOM'",[w]);await step("dispatch","failed");await step("retry","queued");
+ await c.query("UPDATE health_integration.gateways SET enabled=true WHERE workspace_id=$1 AND code='SIM-MEDCOM'",[w]);await step("dispatch","delivered");await step("acknowledge","acknowledged");
+ const check=await c.query("SELECT m.attempts,(SELECT count(*)::int FROM health_integration.events e WHERE e.workspace_id=m.workspace_id AND e.message_id=m.id) events FROM health_integration.messages m WHERE m.id=$1",[msg.id]);if(check.rows[0].attempts!==2||check.rows[0].events!==5)throw new Error("Event verification failed");
+ await c.query("ROLLBACK TO SAVEPOINT integration_smoke");
+ const seed=await c.query("SELECT count(*)::int gateways FROM health_integration.gateways WHERE workspace_id=$1",[w]);if(seed.rows[0].gateways!==5)throw new Error("Gateway count");
+ await c.query("COMMIT");console.log("[integration] COMMITTED: "+JSON.stringify({...counts.rows[0],...seed.rows[0],outboxFailureRetryDeliveryAcknowledgment:"PASS (rolled back)"}));
+}catch(e){await c.query("ROLLBACK").catch(()=>{});console.error("[integration] FAILED: "+(typeof e.code==="string"&&/^[A-Z0-9_]{1,60}$/.test(e.code)?e.code:"VERIFICATION_FAILED"));process.exitCode=1;}finally{await c.end().catch(()=>{});}
