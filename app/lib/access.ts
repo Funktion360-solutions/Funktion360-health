@@ -574,3 +574,29 @@ export async function mutateIntegration(input:{kind:string;gateway:string;sender
   await c.query("COMMIT");return message;
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getSimulationData(){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const clock=(await c.query("SELECT paused,to_char(simulation_time AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS time FROM health_simulation.workspaces WHERE id=$1",[workspace])).rows[0];
+  const runs=await c.query("SELECT r.id,r.scenario,r.status,p.patient_number,to_char(r.started_sim AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS started FROM health_simulation.runs r LEFT JOIN health_registry.patients p ON p.workspace_id=r.workspace_id AND p.id=r.patient_id WHERE r.workspace_id=$1 ORDER BY (r.status='active') DESC,r.created_at DESC LIMIT 50",[workspace]);
+  const selected=runs.rows[0]??null;
+  const jobs=await c.query("SELECT id,ordinal,kind,status,detail,to_char(due_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS due FROM health_simulation.jobs WHERE workspace_id=$1 AND run_id=$2 ORDER BY ordinal",[workspace,selected?.id??null]);
+  const events=await c.query("SELECT id::text,action,detail,to_char(sim_time AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS time FROM health_simulation.events WHERE workspace_id=$1 ORDER BY id DESC LIMIT 100",[workspace]);
+  const stats=(await c.query("SELECT (SELECT count(*)::int FROM health_registry.patients WHERE workspace_id=$1 AND synthetic) patients,(SELECT count(*)::int FROM health_emergency.visits WHERE workspace_id=$1 AND closed_at IS NULL) emergency,(SELECT count(*)::int FROM health_laboratory.requisitions WHERE workspace_id=$1 AND status IN ('ordered','received','analyzed')) laboratory,(SELECT count(*)::int FROM health_integration.messages WHERE workspace_id=$1 AND status='queued') queued,(SELECT count(*)::int FROM health_integration.messages WHERE workspace_id=$1 AND status='failed') failed",[workspace])).rows[0];
+  await c.query("COMMIT");return {clock,runs:runs.rows,selected,jobs:jobs.rows,events:events.rows,stats};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutateSimulation(op:string,scenario:string,minutes:number){
+ if(!await validSession())throw new Error("Access denied");
+ if(!["create","start","pause","advance","cancel"].includes(op)||!Number.isInteger(minutes))throw new Error("Invalid operation");
+ const c=await getPool().connect();
+ try{
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  await c.query("SELECT health_simulation.control($1,$2,$3,$4,$5)",[workspace,m.id,op,scenario,minutes]);
+  await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
