@@ -52,7 +52,7 @@ export default function Desktop({initial, organizations, role, staff, audit:init
   </div>
   <div className="workspace">
    <nav className="sidebar"><div className="sidehead">Funktion360 Health</div><div className="sidegroup">Min arbejdsplads</div><div className="unit-picker"><label htmlFor="unit">Organisation / afdeling</label><select id="unit" value={unit} onChange={e=>setUnit(e.target.value)}>{organizations.map(o=><option key={o.unitId} value={o.unitId}>{o.name} — {o.unitName}</option>)}</select></div>
-    {modules.map(([name,icon,desc])=><button title={desc} key={name} className={module===name?"active":""} onClick={()=>{if(name==="Lægepraksis"){window.location.assign("/practice");return;}if(name==="Medicinkort"){window.location.assign("/medication?patient="+encodeURIComponent(current.id));return;}setModule(name);setTab(name==="Medicinkort"?"Medicinkort":name==="Laboratorie"?"Prøver og svar":"Overblik");}}><span>{icon}</span>{name}</button>)}
+    {modules.map(([name,icon,desc])=><button title={desc} key={name} className={module===name?"active":""} onClick={()=>{if(name==="Lægepraksis"){window.location.assign("/practice");return;}if(name==="Medicinkort"){window.location.assign("/medication?patient="+encodeURIComponent(current.id));return;}setModule(name);setTab(name==="Laboratorie"?"Prøver og svar":"Overblik");}}><span>{icon}</span>{name}</button>)}
     <div className="sidegroup">Miljø</div><p>Kun syntetiske data<br/>Ingen ekstern integration</p>
    </nav>
    <main className="main">
