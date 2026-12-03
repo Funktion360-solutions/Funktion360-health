@@ -162,3 +162,54 @@ export async function mutateMedication(input:{kind:string;patient:string;order:s
   await c.query("COMMIT");
  }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
 }
+
+export async function getPharmacyData(requested:string,requestedUnit:string){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if(!await owner(c)){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT id,patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind='pharmacy' ORDER BY o.name,u.name",[workspace]);
+  const patient=patients.rows.find(p=>p.number===requested)||patients.rows[0],unit=units.rows.find(u=>u.id===requestedUnit)||units.rows[0];
+  const inventory=await c.query("SELECT p.id,p.product_code AS code,p.name,i.quantity,i.price_ore FROM health_pharmacy.inventory i JOIN health_medication.products p ON p.workspace_id=i.workspace_id AND p.id=i.product_id WHERE i.workspace_id=$1 AND i.unit_id=$2 ORDER BY p.product_code",[workspace,unit?.id??null]);
+  const rx=await c.query("SELECT r.id,r.prescription_number AS number,r.status,p.name,p.product_code AS code,a.status AS order_status,i.quantity,i.price_ore FROM health_medication.prescriptions r JOIN health_medication.orders a ON a.workspace_id=r.workspace_id AND a.id=r.order_id JOIN health_medication.products p ON p.workspace_id=a.workspace_id AND p.id=a.product_id LEFT JOIN health_pharmacy.inventory i ON i.workspace_id=r.workspace_id AND i.unit_id=$3 AND i.product_id=p.id WHERE r.workspace_id=$1 AND r.patient_id=$2 ORDER BY r.issued_at DESC LIMIT 500",[workspace,patient?.id??null,unit?.id??null]);
+  const receipts=await c.query("SELECT d.receipt_number AS number,p.name,d.gross_ore,d.subsidy_ore,d.paid_ore,d.payment_method,to_char(d.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_pharmacy.dispensations d JOIN health_medication.products p ON p.workspace_id=d.workspace_id AND p.id=d.product_id WHERE d.workspace_id=$1 AND d.patient_id=$2 ORDER BY d.created_at DESC LIMIT 100",[workspace,patient?.id??null]);
+  const ctr=await c.query("SELECT coalesce(sum(gross_ore),0)::text AS gross,coalesce(sum(subsidy_ore),0)::text AS subsidy,coalesce(sum(paid_ore),0)::text AS paid FROM health_pharmacy.dispensations WHERE workspace_id=$1 AND patient_id=$2",[workspace,patient?.id??null]);
+  const purchases=await c.query("SELECT a.id,p.name,a.quantity,a.status,a.supplier,to_char(a.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_pharmacy.purchase_orders a JOIN health_medication.products p ON p.workspace_id=a.workspace_id AND p.id=a.product_id WHERE a.workspace_id=$1 AND a.unit_id=$2 ORDER BY a.created_at DESC LIMIT 100",[workspace,unit?.id??null]);
+  const movements=await c.query("SELECT p.name,m.delta,m.kind,to_char(m.created_at AT TIME ZONE 'Europe/Copenhagen','DD-MM-YYYY HH24:MI') AS recorded FROM health_pharmacy.stock_movements m JOIN health_medication.products p ON p.workspace_id=m.workspace_id AND p.id=m.product_id WHERE m.workspace_id=$1 AND m.unit_id=$2 ORDER BY m.created_at DESC LIMIT 100",[workspace,unit?.id??null]);
+  await c.query("COMMIT");
+  return {patients:patients.rows.map(p=>({number:String(p.number),name:String(p.name)})),units:units.rows.map(u=>({id:String(u.id),name:String(u.name)})),patient:patient?{number:String(patient.number),name:String(patient.name)}:null,unit:unit?{id:String(unit.id),name:String(unit.name)}:null,inventory:inventory.rows,rx:rx.rows,receipts:receipts.rows,ctr:ctr.rows[0],purchases:purchases.rows,movements:movements.rows};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutatePharmacy(input:{kind:string;patient:string;unit:string;rx:string;code:string;quantity:number;purchase:string;payment:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  // Same lock as medication changes, then pharmacy lock, to avoid pause/dispense races.
+  await c.query("SELECT pg_advisory_xact_lock(360008002)");
+  await c.query("SELECT pg_advisory_xact_lock(360009002)");
+  const u=(await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind='pharmacy'",[workspace,input.unit])).rows[0];if(!u)throw new Error("Invalid pharmacy");
+  if(input.kind==="dispense"){
+   if(!["SIM-kort","SIM-kontant"].includes(input.payment))throw new Error("Invalid payment");
+   const rx=(await c.query("SELECT r.id,r.order_id,r.patient_id,a.product_id FROM health_medication.prescriptions r JOIN health_medication.orders a ON a.workspace_id=r.workspace_id AND a.id=r.order_id JOIN health_registry.patients p ON p.workspace_id=r.workspace_id AND p.id=r.patient_id WHERE r.workspace_id=$1 AND r.id=$2 AND p.patient_number=$3 AND p.synthetic AND p.active AND r.status='open' AND a.status='active' FOR UPDATE OF r,a",[workspace,input.rx,input.patient])).rows[0];if(!rx)throw new Error("Invalid prescription");
+   const k=[workspace,u.id,rx.product_id];
+   const stock=(await c.query("UPDATE health_pharmacy.inventory SET quantity=quantity-1 WHERE workspace_id=$1 AND unit_id=$2 AND product_id=$3 AND quantity>0 RETURNING price_ore",k)).rows[0];if(!stock)throw new Error("Out of stock");
+   const d=(await c.query("INSERT INTO health_pharmacy.dispensations(workspace_id,unit_id,product_id,prescription_id,order_id,patient_id,actor_membership_id,receipt_number,gross_ore,subsidy_ore,payment_method) VALUES($1,$2,$3,$4,$5,$6,$7,'SIM-KV-'||upper(replace(gen_random_uuid()::text,'-','')),$8,$9,$10) RETURNING id",[...k,rx.id,rx.order_id,rx.patient_id,m.id,stock.price_ore,Math.floor(stock.price_ore/4),input.payment])).rows[0];
+   await c.query("UPDATE health_medication.prescriptions SET status='dispensed',updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,rx.id]);
+   await c.query("INSERT INTO health_pharmacy.stock_movements(workspace_id,unit_id,product_id,delta,kind,dispensation_id,actor_membership_id) VALUES($1,$2,$3,-1,'dispense',$4,$5)",[...k,d.id,m.id]);
+   await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,'prescription.dispense',$3,$4,$5,$6)",[workspace,m.id,rx.patient_id,d.id,u.organization_id,u.id]);
+  }else if(input.kind==="order"){
+   if(!Number.isInteger(input.quantity)||input.quantity<1||input.quantity>1000||!/^SIM-MED-[0-9]{3}$/.test(input.code))throw new Error("Invalid purchase");
+   const i=(await c.query("SELECT i.product_id FROM health_pharmacy.inventory i JOIN health_medication.products p ON p.workspace_id=i.workspace_id AND p.id=i.product_id WHERE i.workspace_id=$1 AND i.unit_id=$2 AND p.product_code=$3 AND p.active",[workspace,u.id,input.code])).rows[0];if(!i)throw new Error("Invalid product");
+   await c.query("INSERT INTO health_pharmacy.purchase_orders(workspace_id,unit_id,product_id,quantity,created_by) VALUES($1,$2,$3,$4,$5)",[workspace,u.id,i.product_id,input.quantity,m.id]);
+  }else if(input.kind==="receive"){
+   const p=(await c.query("UPDATE health_pharmacy.purchase_orders SET status='received',received_at=now() WHERE workspace_id=$1 AND unit_id=$2 AND id=$3 AND status='ordered' RETURNING product_id,quantity,id",[workspace,u.id,input.purchase])).rows[0];if(!p)throw new Error("Invalid purchase");
+   const k=[workspace,u.id,p.product_id];
+   await c.query("UPDATE health_pharmacy.inventory SET quantity=quantity+$4 WHERE workspace_id=$1 AND unit_id=$2 AND product_id=$3",[...k,p.quantity]);
+   await c.query("INSERT INTO health_pharmacy.stock_movements(workspace_id,unit_id,product_id,delta,kind,purchase_id,actor_membership_id) VALUES($1,$2,$3,$4,'receive',$5,$6)",[...k,p.quantity,p.id,m.id]);
+  }else throw new Error("Invalid operation");
+  await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
