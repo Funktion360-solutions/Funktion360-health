@@ -56,3 +56,53 @@ export async function mutateCore(input:{kind:"patient"|"note";patientNumber:stri
   await client.query("COMMIT");return patientNumber;
  }catch(e){await client.query("ROLLBACK").catch(()=>{});throw e;}finally{client.release();}
 }
+
+const practiceReasons=["Kontrol","Opfølgning","Ny konsultation","Forebyggelse"];
+export async function getPracticeData(){
+ if(!await validSession())return null;
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  const m=await owner(c);if(!m){await c.query("ROLLBACK");return null;}
+  const patients=await c.query("SELECT patient_number AS number,given_name||' '||family_name AS name FROM health_registry.patients WHERE workspace_id=$1 AND synthetic AND active ORDER BY patient_number LIMIT 500",[workspace]);
+  const units=await c.query("SELECT u.id,o.name||' / '||u.name AS name FROM health_organization.units u JOIN health_organization.organizations o ON o.workspace_id=u.workspace_id AND o.id=u.organization_id WHERE u.workspace_id=$1 AND o.kind='practice' ORDER BY o.name,u.name",[workspace]);
+  const appointments=await c.query("SELECT a.id,a.unit_id,a.status,a.reason,p.patient_number,p.given_name||' '||p.family_name AS patient,u.name AS unit,o.name AS organization,to_char(a.starts_at AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD') AS day,to_char(a.starts_at AT TIME ZONE 'Europe/Copenhagen','HH24:MI') AS start,to_char(a.ends_at AT TIME ZONE 'Europe/Copenhagen','HH24:MI') AS finish,coalesce(j.body,'') AS note FROM health_practice.appointments a JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id JOIN health_organization.units u ON u.workspace_id=a.workspace_id AND u.id=a.unit_id JOIN health_organization.organizations o ON o.workspace_id=a.workspace_id AND o.id=a.organization_id LEFT JOIN health_practice.consultations v ON v.workspace_id=a.workspace_id AND v.appointment_id=a.id LEFT JOIN health_clinical.journal_notes j ON j.workspace_id=v.workspace_id AND j.id=v.journal_note_id WHERE a.workspace_id=$1 AND p.synthetic ORDER BY a.starts_at DESC LIMIT 500",[workspace]);
+  const date=await c.query("SELECT to_char(now() AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD') AS today");
+  await c.query("COMMIT");return {patients:patients.rows.map(p=>({number:String(p.number),name:String(p.name)})),units:units.rows.map(u=>({id:String(u.id),name:String(u.name)})),appointments:appointments.rows.map(a=>({id:String(a.id),unitId:String(a.unit_id),status:String(a.status),reason:String(a.reason),number:String(a.patient_number),patient:String(a.patient),unit:String(a.unit),organization:String(a.organization),day:String(a.day),start:String(a.start),finish:String(a.finish),note:String(a.note)})),today:String(date.rows[0].today)};
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
+export async function mutatePractice(input:{kind:string;id:string;patient:string;unit:string;day:string;time:string;duration:number;reason:string;body:string}){
+ if(!await validSession())throw new Error("Access denied");
+ const c=await getPool().connect();
+ try {
+  await c.query("BEGIN");const m=await owner(c);if(!m)throw new Error("Access denied");
+  // Serialize all practice changes; booking overlap is checked in this transaction.
+  await c.query("SELECT pg_advisory_xact_lock(360007002)");
+  let a:any, action:string;
+  if(input.kind==="book"){
+   if(!/^\d{4}-\d{2}-\d{2}$/.test(input.day)||!/^\d{2}:\d{2}$/.test(input.time)||![15,30,45,60].includes(input.duration)||!practiceReasons.includes(input.reason))throw new Error("Invalid booking");
+   const u=await c.query("SELECT u.id,u.organization_id FROM health_organization.units u JOIN health_organization.organizations o ON o.id=u.organization_id AND o.workspace_id=u.workspace_id WHERE u.workspace_id=$1 AND u.id=$2 AND o.kind='practice'",[workspace,input.unit]);if(u.rowCount!==1)throw new Error("Invalid unit");
+   const p=await c.query("SELECT id FROM health_registry.patients WHERE workspace_id=$1 AND patient_number=$2 AND synthetic AND active",[workspace,input.patient]);if(p.rowCount!==1)throw new Error("Invalid patient");
+   const local=input.day+" "+input.time;
+   const overlap=await c.query("WITH s AS (SELECT $4::timestamp AT TIME ZONE 'Europe/Copenhagen' AS t) SELECT to_char(s.t AT TIME ZONE 'Europe/Copenhagen','YYYY-MM-DD HH24:MI')=$4 AS valid, EXISTS(SELECT 1 FROM health_practice.appointments a WHERE a.workspace_id=$1 AND (a.unit_id=$2 OR a.patient_id=$3) AND a.status<>'cancelled' AND a.starts_at<s.t+make_interval(mins=>$5::int) AND a.ends_at>s.t) AS busy FROM s",[workspace,u.rows[0].id,p.rows[0].id,local,input.duration]);
+   if(!overlap.rows[0].valid)throw new Error("Invalid local time");if(overlap.rows[0].busy)throw new Error("Overlap");
+   const inserted=await c.query("INSERT INTO health_practice.appointments(workspace_id,patient_id,organization_id,unit_id,created_by,starts_at,ends_at,reason) VALUES($1,$2,$3,$4,$5,$6::timestamp AT TIME ZONE 'Europe/Copenhagen',($6::timestamp AT TIME ZONE 'Europe/Copenhagen')+make_interval(mins=>$7::int),$8) RETURNING *",[workspace,p.rows[0].id,u.rows[0].organization_id,u.rows[0].id,m.id,local,input.duration,input.reason]);a=inserted.rows[0];action="appointment.create";
+  }else{
+   const r=await c.query("SELECT a.* FROM health_practice.appointments a JOIN health_registry.patients p ON p.workspace_id=a.workspace_id AND p.id=a.patient_id WHERE a.workspace_id=$1 AND a.id=$2 AND p.synthetic AND p.active FOR UPDATE OF a",[workspace,input.id]);if(r.rowCount!==1)throw new Error("Invalid appointment");a=r.rows[0];
+   const allowed:Record<string,string[]>={arrive:["booked"],start:["arrived"],complete:["in_progress"],cancel:["booked","arrived"]};if(!allowed[input.kind]?.includes(a.status))throw new Error("Invalid state");
+   const status:Record<string,string>={arrive:"arrived",start:"in_progress",complete:"completed",cancel:"cancelled"};
+   if(input.kind==="start"){
+    await c.query("INSERT INTO health_practice.consultations(workspace_id,appointment_id,patient_id,organization_id,unit_id,author_membership_id) VALUES($1,$2,$3,$4,$5,$6)",[workspace,a.id,a.patient_id,a.organization_id,a.unit_id,m.id]);
+   }
+   if(input.kind==="complete"){
+    const body=input.body.trim();if(body.length<1||body.length>4000||/\b\d{6}[- ]?\d{4}\b/.test(body))throw new Error("Invalid synthetic note");
+    const note=await c.query("INSERT INTO health_clinical.journal_notes(workspace_id,patient_id,organization_id,unit_id,author_membership_id,body) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[workspace,a.patient_id,a.organization_id,a.unit_id,m.id,body]);
+    const v=await c.query("UPDATE health_practice.consultations SET completed_at=now(),journal_note_id=$3 WHERE workspace_id=$1 AND appointment_id=$2 AND completed_at IS NULL",[workspace,a.id,note.rows[0].id]);if(v.rowCount!==1)throw new Error("Missing consultation");
+    await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,'journal.create',$3,$4,$5,$6)",[workspace,m.id,a.patient_id,note.rows[0].id,a.organization_id,a.unit_id]);
+   }
+   await c.query("UPDATE health_practice.appointments SET status=$3,updated_at=now() WHERE workspace_id=$1 AND id=$2",[workspace,a.id,status[input.kind]]);action="appointment."+input.kind;
+  }
+  await c.query("INSERT INTO health_audit.events(workspace_id,actor_membership_id,action,patient_id,entity_id,organization_id,unit_id) VALUES($1,$2,$3,$4,$5,$6,$7)",[workspace,m.id,action,a.patient_id,a.id,a.organization_id,a.unit_id]);
+  await c.query("COMMIT");
+ }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e;}finally{c.release();}
+}
